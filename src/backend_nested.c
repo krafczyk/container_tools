@@ -326,7 +326,7 @@ static enum ct_nested_build_result ct_nested_build(
                    ? 64U + CT_NESTED_ROOT_ENTRY_LIMIT * 3U +
                          request->map->count * 5U + payload_count
                   : backend == CT_NESTED_BACKEND_PROOT
-                         ? 22U + request->map->count * 2U + payload_count
+                         ? 24U + request->map->count * 2U + payload_count
                         : 16U + request->executable->stage_count *
                                     (2U + CT_EXECUTABLE_ENV_ARGUMENT_MAX) +
                               payload_count;
@@ -349,7 +349,8 @@ static enum ct_nested_build_result ct_nested_build(
 
 static int ct_nested_probe(enum ct_nested_backend backend,
                             const struct ct_nested_request *request,
-                            int *trustworthy, int *fallback_allowed)
+                            int *trustworthy, int *fallback_allowed,
+                            char detail[CT_NESTED_DETAIL_MAX])
 {
   struct ct_nested_command command = {0};
   struct ct_supervisor_probe_result result;
@@ -357,10 +358,15 @@ static int ct_nested_probe(enum ct_nested_backend backend,
   if (trustworthy == NULL || fallback_allowed == NULL) return 125;
   *trustworthy = 0;
   *fallback_allowed = 0;
+  detail[0] = '\0';
   {
     const enum ct_nested_build_result build_result =
         ct_nested_build(backend, request, 1, &command);
     if (build_result != CT_NESTED_BUILD_OK) {
+      const char *cause = command.layout_detail;
+      if (cause == NULL) cause = build_result == CT_NESTED_BUILD_UNSUPPORTED
+          ? "selected root or projections cannot be represented" : "could not construct probe command";
+      (void)snprintf(detail, CT_NESTED_DETAIL_MAX, "%s; probe not launched", cause);
       *trustworthy = build_result == CT_NESTED_BUILD_UNSUPPORTED;
       *fallback_allowed = build_result == CT_NESTED_BUILD_UNSUPPORTED;
       ct_nested_command_destroy(&command);
@@ -369,6 +375,7 @@ static int ct_nested_probe(enum ct_nested_backend backend,
   }
 #ifdef CT_SUPERVISOR_TEST_SEAM
   if (getenv("CT_TEST_NESTED_INFRASTRUCTURE_FAILURE") != NULL) {
+    (void)snprintf(detail, CT_NESTED_DETAIL_MAX, "probe supervision or cleanup failed");
     ct_nested_command_destroy(&command);
     return 125;
   }
@@ -379,10 +386,14 @@ static int ct_nested_probe(enum ct_nested_backend backend,
   ct_nested_command_destroy(&command);
   if (completion != CT_SUPERVISOR_PROBE_COMPLETED ||
       result.infrastructure_failed != 0) {
+    (void)snprintf(detail, CT_NESTED_DETAIL_MAX, "probe supervision or cleanup failed");
     return 125;
   }
   *trustworthy = 1;
   *fallback_allowed = result.interrupted == 0;
+  if (result.status != 0) {
+    (void)snprintf(detail, CT_NESTED_DETAIL_MAX, "semantic probe returned status %d", result.status);
+  }
   return result.status;
 }
 
@@ -460,7 +471,7 @@ int ct_backend_nested_diagnose(
       int trustworthy;
       if (backend == CT_NESTED_BACKEND_BUBBLEWRAP) frozen.bubblewrap_path = tool;
       else frozen.proot_path = tool;
-      probe = ct_nested_probe(backend, &frozen, &trustworthy, &fallback_allowed);
+      probe = ct_nested_probe(backend, &frozen, &trustworthy, &fallback_allowed, report->detail);
       if (trustworthy == 0) return 125;
     }
     if (probe == 0) {
@@ -570,8 +581,14 @@ int ct_backend_nested_execute_detailed(
     if (backend != CT_NESTED_BACKEND_REWRITE) {
       int fallback_allowed;
       int trustworthy;
-      probe = ct_nested_probe(backend, &frozen, &trustworthy, &fallback_allowed);
+      probe = ct_nested_probe(backend, &frozen, &trustworthy, &fallback_allowed,
+                              outcomes[(size_t)backend].detail);
       if (probe != 0) {
+        if (request->verbose && fprintf(stderr, "container-tools: host exec: backend=%s: %s\n",
+                ct_backend_nested_name(backend), outcomes[(size_t)backend].detail) < 0) {
+          if (failure != NULL) *failure = CT_NESTED_PRE_DISPATCH_DIAGNOSTIC_OUTPUT;
+          return 125;
+        }
         outcomes[(size_t)backend].operational = CT_NESTED_OPERATIONAL_NO;
         outcomes[(size_t)backend].reason_code = ct_nested_probe_reason(probe);
         last_failure = trustworthy == 0
@@ -595,6 +612,12 @@ int ct_backend_nested_execute_detailed(
     if (backend == CT_NESTED_BACKEND_REWRITE &&
         ct_backend_rewrite_warning(stderr, request->profile->semantics,
                                    outcomes) != 0) {
+      ct_nested_command_destroy(&command);
+      if (failure != NULL) *failure = CT_NESTED_PRE_DISPATCH_DIAGNOSTIC_OUTPUT;
+      return 125;
+    }
+    if (request->verbose && fprintf(stderr, "container-tools: host exec: dispatch backend=%s\n",
+                                    ct_backend_nested_name(backend)) < 0) {
       ct_nested_command_destroy(&command);
       if (failure != NULL) *failure = CT_NESTED_PRE_DISPATCH_DIAGNOSTIC_OUTPUT;
       return 125;

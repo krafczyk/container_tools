@@ -245,6 +245,9 @@ if(BUILD_TESTING)
   container_tools_enable_warnings(test_runtime_child)
 
   if(CONTAINER_TOOLS_STATIC)
+    add_test(NAME container_tools_proot_null
+      COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/tests/proot_null.sh" "$<TARGET_FILE:container-tools>")
+    set_tests_properties(container_tools_proot_null PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 20)
     add_executable(test_executable_static tests/test_executable.c)
     target_link_libraries(test_executable_static PRIVATE container_tools_test_core)
     target_include_directories(test_executable_static PRIVATE src "${CMAKE_CURRENT_BINARY_DIR}/generated")

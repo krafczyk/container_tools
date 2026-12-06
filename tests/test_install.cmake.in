@@ -135,8 +135,24 @@ file(REMOVE "${fake_backend_log}")
 execute_process(
   COMMAND "@CMAKE_COMMAND@" -E env "PATH=${fake_backend_dir}:$ENV{PATH}"
           "CT_U7_BACKEND_LOG=${fake_backend_log}"
+          "${prefix}/bin/container-tools" host doctor --config "${CMAKE_BINARY_DIR}/full-root.toml" --json
+  RESULT_VARIABLE probe_report_result OUTPUT_VARIABLE probe_report
+)
+if(NOT probe_report_result EQUAL 0)
+  message(FATAL_ERROR "host doctor failed to diagnose completed probes")
+endif()
+string(JSON bwrap_detail GET "${probe_report}" backends 0 detail)
+string(JSON proot_detail GET "${probe_report}" backends 1 detail)
+if(NOT bwrap_detail STREQUAL "semantic probe returned status 17" OR
+   NOT proot_detail STREQUAL "semantic probe returned status 18")
+  message(FATAL_ERROR "host doctor lost backend-specific probe statuses")
+endif()
+file(REMOVE "${fake_backend_log}")
+execute_process(
+  COMMAND "@CMAKE_COMMAND@" -E env "PATH=${fake_backend_dir}:$ENV{PATH}"
+          "CT_U7_BACKEND_LOG=${fake_backend_log}"
           "${prefix}/bin/container-tools" host exec
-          --config "${CMAKE_BINARY_DIR}/full-root.toml" --allow-degraded=rewrite --
+          --config "${CMAKE_BINARY_DIR}/full-root.toml" --allow-degraded=rewrite --verbose --
           /bin/sh -c "printf payload; exit 42"
   RESULT_VARIABLE full_root_with_consent_result
   OUTPUT_VARIABLE full_root_with_consent_output
@@ -147,6 +163,9 @@ if(NOT full_root_with_consent_result EQUAL 42 OR
    NOT full_root_with_consent_output STREQUAL "payload" OR
    NOT full_root_with_consent_log STREQUAL "bubblewrap probe\nproot probe\n" OR
    NOT full_root_with_consent_error MATCHES "requested semantics full-root" OR
+   NOT full_root_with_consent_error MATCHES "backend=bubblewrap: semantic probe returned status 17" OR
+   NOT full_root_with_consent_error MATCHES "backend=proot: semantic probe returned status 18" OR
+   NOT full_root_with_consent_error MATCHES "dispatch backend=rewrite" OR
    NOT full_root_with_consent_error MATCHES "bubblewrap=probe-failed, proot=probe-failed" OR
    NOT full_root_with_consent_error MATCHES "descendants do not receive" OR
    NOT full_root_with_consent_error MATCHES "read-only access is not enforced")

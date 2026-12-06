@@ -28,8 +28,9 @@ cache readers and publishers and retains synchronization files.
 
 Unknown, empty, missing, and duplicate `--backend` values fail with usage
 status before configuration, manifest, allocation, or backend access.
-`--verbose` writes one bounded backend-selection diagnostic to stderr
-before dispatch.
+`--verbose` reports the requested selection, any failed semantic probes and
+the backend chosen for dispatch on stderr. Probe diagnostics distinguish an
+unsupported root layout from a probe that actually ran and returned a status.
 
 Bubblewrap assembles a private tmpfs root from bounded selected-root entries,
 preserves symlinks, and splits only branches needed by ordered requested
@@ -44,9 +45,11 @@ Bubblewrap uses its supported default non-CLOEXEC
 descriptor inheritance through the trampoline and otherwise adds no namespaces
 or isolation. When the caller supplies a high non-CLOEXEC descriptor, the
 semantic probe verifies it before Bubblewrap becomes ready. PRoot
-uses only `-r`, ordered `-b` entries including caller `/proc`, `-w`, the
+uses only `-r`, ordered `-b` entries including caller `/proc` and `/dev/null`, `-w`, the
 internal trampoline, and payload argv; it is ineligible where container-tools
-must enforce read-only root or projection access. Rewrite is deliberately weak:
+must enforce read-only root or projection access. The null-device binding lets
+children redirect standard streams even when the selected root lacks `/dev`.
+An explicit projection at `/dev` or `/dev/null` takes precedence. Rewrite is deliberately weak:
 it runs a validated native ELF or bounded shebang entry only and does not
 provide descendant selected-root semantics. It emits a degradation warning
 before dispatch that names the requested semantics, Bubblewrap and PRoot
@@ -217,7 +220,7 @@ Each `backends` element has exactly these required fields:
 | `eligible` | boolean | Whether the profile and invocation policy permit the backend. |
 | `operational` | string | Exactly `yes`, `no`, or `not-probed`; never null. |
 | `reason_code` | string | One of the nine closed reason codes below; never null. |
-| `detail` | string | A non-null machine-escaped diagnostic string. The current backend implementation emits an empty string; it does not publish probe-output detail. |
+| `detail` | string | A bounded explanation for a failed probe, including its status if it ran; otherwise it may be empty. Raw probe output is never published. |
 
 The closed doctor `reason_code` values are `ready`, `not-installed`,
 `incompatible-profile`, `mount-plan-unavailable`, `policy-denied`,

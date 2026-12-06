@@ -482,6 +482,7 @@ static int ct_host_exec(int argument_count, char **arguments)
     request.inherited_descriptor = inherited_descriptor;
     request.bubblewrap_path = NULL;
     request.proot_path = NULL;
+    request.verbose = verbose;
     dispatch_result = ct_backend_nested_execute_detailed(
         &request, backend, allow_rewrite, &dispatch_failure);
     (void)close(trampoline_descriptor); (void)close(control_descriptor);
@@ -519,8 +520,9 @@ static int ct_host_doctor_human(
     return 1;
   }
   for (index = 0U; index < CT_NESTED_BACKEND_COUNT; ++index) {
-    if (fprintf(stdout, "%s: %s\n", ct_backend_nested_name(reports[index].backend),
-                reports[index].reason_code) < 0) {
+    if (fprintf(stdout, "%s: %s%s%s\n", ct_backend_nested_name(reports[index].backend),
+                reports[index].reason_code, reports[index].detail[0] ? ": " : "",
+                reports[index].detail) < 0) {
       return 1;
     }
   }

@@ -43,9 +43,11 @@ struct ct_nested_request {
   int inherited_descriptor;
   const char *bubblewrap_path;
   const char *proot_path;
+  int verbose; /**< Emit bounded backend decisions to stderr before dispatch. */
 };
 /** Owned argv and formatted values for one bounded backend operation. */
 struct ct_nested_command {
+  const char *layout_detail; /**< Optional static diagnostic for unsupported layouts. */
   char **arguments;
   char **owned;
   size_t count;
