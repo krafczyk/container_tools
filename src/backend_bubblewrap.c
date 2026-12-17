@@ -2,6 +2,7 @@
 #include "backend_bubblewrap.h"
 
 #include "storage_timeout.h"
+#include "startup_log.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -9,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 struct ct_bubblewrap_root_entries {
@@ -22,6 +24,26 @@ struct ct_bubblewrap_build_context {
   struct ct_nested_command *command;
   const char *root;
 };
+
+static int ct_bubblewrap_stat(const char *path, struct stat *status, int nofollow)
+{
+  int result;
+  const char *operation = nofollow ? "lstat" : "stat";
+  ct_startup_log_event("nested-layout-source", "begin", 0, 0, operation, path);
+#ifdef CT_STORAGE_TIMEOUT_TEST_SEAM
+  {
+    const char *delay = getenv("CT_TEST_BUBBLEWRAP_STAT_DELAY_MS");
+    if (delay != NULL) {
+      const long milliseconds = strtol(delay, NULL, 10);
+      const struct timespec duration = {milliseconds / 1000L, (milliseconds % 1000L) * 1000000L};
+      (void)nanosleep(&duration, NULL);
+    }
+  }
+#endif
+  result = nofollow ? lstat(path, status) : stat(path, status);
+  ct_startup_log_event("nested-layout-source", "end", result, result != 0 ? errno : 0, operation, path);
+  return result;
+}
 
 static int ct_bubblewrap_name_compare(const void *left, const void *right)
 {
@@ -45,7 +67,9 @@ static enum ct_nested_build_result ct_bubblewrap_root_entries_collect(
   struct dirent *entry;
   enum ct_nested_build_result result = CT_NESTED_BUILD_OK;
   entries->count = 0U;
+  ct_startup_log_event("nested-layout-source", "begin", 0, 0, "opendir", root);
   directory = opendir(root);
+  ct_startup_log_event("nested-layout-source", "end", directory == NULL, directory == NULL ? errno : 0, "opendir", root);
   if (directory == NULL) return CT_NESTED_BUILD_INTERNAL_FAILURE;
   errno = 0;
   while ((entry = readdir(directory)) != NULL) {
@@ -87,7 +111,7 @@ static enum ct_nested_build_result ct_bubblewrap_add_entry(
   char link_target[CT_HOST_PATH_MAX];
   struct stat status;
   ssize_t link_length;
-  if (lstat(source, &status) != 0) {
+  if (ct_bubblewrap_stat(source, &status, 1) != 0) {
     return CT_NESTED_BUILD_INTERNAL_FAILURE;
   }
   if (S_ISDIR(status.st_mode) || S_ISREG(status.st_mode)) {
@@ -103,6 +127,7 @@ static enum ct_nested_build_result ct_bubblewrap_add_entry(
   }
   if (!S_ISLNK(status.st_mode)) {
     command->layout_detail = "unsupported file type in selected root";
+    ct_startup_log_event("nested-layout", "rejected", CT_NESTED_BUILD_UNSUPPORTED, 0, "unsupported-file-type", source);
     return CT_NESTED_BUILD_UNSUPPORTED;
   }
   link_length = readlink(source, link_target, sizeof(link_target) - 1U);
@@ -157,11 +182,13 @@ static enum ct_nested_build_result ct_bubblewrap_add_lower_directory(
   enum ct_nested_build_result collect_result;
   if (depth > 64U) {
     command->layout_detail = "selected-root assembly exceeds directory depth limit";
+    ct_startup_log_event("nested-layout", "rejected", CT_NESTED_BUILD_UNSUPPORTED, 0, "directory-depth-limit", source);
     return CT_NESTED_BUILD_UNSUPPORTED;
   }
   collect_result = ct_bubblewrap_root_entries_collect(source, &entries);
   if (collect_result == CT_NESTED_BUILD_UNSUPPORTED) {
     command->layout_detail = "selected-root directory exceeds entry limit";
+    ct_startup_log_event("nested-layout", "rejected", CT_NESTED_BUILD_UNSUPPORTED, 0, "directory-entry-limit", source);
   }
   if (collect_result != CT_NESTED_BUILD_OK) return collect_result;
   for (index = 0U; index < entries.count; ++index) {
@@ -180,14 +207,16 @@ static enum ct_nested_build_result ct_bubblewrap_add_lower_directory(
         target_length < 0 || (size_t)target_length >= sizeof(child_target)) {
       ct_bubblewrap_root_entries_destroy(&entries);
       command->layout_detail = "selected-root path exceeds assembly length limit";
+      ct_startup_log_event("nested-layout", "rejected", CT_NESTED_BUILD_UNSUPPORTED, 0, "path-length-limit", source);
       return CT_NESTED_BUILD_UNSUPPORTED;
     }
     if (++*entry_count > CT_NESTED_ROOT_ENTRY_LIMIT) {
       ct_bubblewrap_root_entries_destroy(&entries);
       command->layout_detail = "selected-root assembly exceeds total entry limit";
+      ct_startup_log_event("nested-layout", "rejected", CT_NESTED_BUILD_UNSUPPORTED, 0, "total-entry-limit", source);
       return CT_NESTED_BUILD_UNSUPPORTED;
     }
-    if (lstat(child_source, &status) != 0) {
+    if (ct_bubblewrap_stat(child_source, &status, 1) != 0) {
       ct_bubblewrap_root_entries_destroy(&entries);
       return CT_NESTED_BUILD_INTERNAL_FAILURE;
     }
@@ -198,6 +227,7 @@ static enum ct_nested_build_result ct_bubblewrap_add_lower_directory(
       if (!S_ISDIR(status.st_mode)) {
         ct_bubblewrap_root_entries_destroy(&entries);
         command->layout_detail = "projection ancestor in selected root is not a directory";
+        ct_startup_log_event("nested-layout", "rejected", CT_NESTED_BUILD_UNSUPPORTED, 0, "ancestor-not-directory", child_source);
         return CT_NESTED_BUILD_UNSUPPORTED;
       }
       if (ct_nested_command_add(command, "--dir") != 0 ||
@@ -249,10 +279,10 @@ static enum ct_nested_build_result ct_bubblewrap_target(
   struct stat destination;
   struct stat visible;
   if (ct_path_map_root_path(request->profile->root, target, lower) != 0 ||
-      stat(source, &visible) != 0) {
+      ct_bubblewrap_stat(source, &visible, 0) != 0) {
     return CT_NESTED_BUILD_INTERNAL_FAILURE;
   }
-  if (stat(lower, &destination) != 0) {
+  if (ct_bubblewrap_stat(lower, &destination, 0) != 0) {
     return allow_missing != 0 && errno == ENOENT
                ? CT_NESTED_BUILD_OK
                : CT_NESTED_BUILD_INTERNAL_FAILURE;
@@ -291,11 +321,11 @@ static enum ct_nested_build_result ct_bubblewrap_overlay_target(
                entry->target + strlen(parent->target)) >= (int)sizeof(path)) {
     return CT_NESTED_BUILD_UNSUPPORTED;
   }
-  if (stat(path, &destination) != 0) {
+  if (ct_bubblewrap_stat(path, &destination, 0) != 0) {
     return errno == ENOENT ? CT_NESTED_BUILD_UNSUPPORTED
                            : CT_NESTED_BUILD_INTERNAL_FAILURE;
   }
-  if (stat(entry->visible, &visible) != 0) {
+  if (ct_bubblewrap_stat(entry->visible, &visible, 0) != 0) {
     return CT_NESTED_BUILD_INTERNAL_FAILURE;
   }
   if (S_ISDIR(destination.st_mode) != S_ISDIR(visible.st_mode)) {
@@ -345,6 +375,7 @@ static int ct_bubblewrap_build(void *opaque)
     const struct ct_path_map_entry *entry = &request->map->entries[index];
     if (ct_bubblewrap_kernel_target(entry->target) != 0) {
       command->layout_detail = "projection overlaps a reserved kernel filesystem";
+      ct_startup_log_event("nested-layout", "rejected", CT_NESTED_BUILD_UNSUPPORTED, 0, "reserved-kernel-target", entry->visible);
       return CT_NESTED_BUILD_UNSUPPORTED;
     }
     if (ct_bubblewrap_add_overlay_parent(entry->target, command) != 0) {
@@ -356,6 +387,7 @@ static int ct_bubblewrap_build(void *opaque)
     build_result = ct_bubblewrap_overlay_target(request, index);
     if (build_result == CT_NESTED_BUILD_UNSUPPORTED) {
       command->layout_detail = "projection target missing within parent overlay or incompatible with source";
+      ct_startup_log_event("nested-layout", "rejected", CT_NESTED_BUILD_UNSUPPORTED, 0, "overlay-target-incompatible", entry->visible);
     }
     if (build_result != CT_NESTED_BUILD_OK) return (int)build_result;
     if (ct_nested_command_add(

@@ -1,4 +1,9 @@
 /* SPDX-License-Identifier: Apache-2.0 OR MIT */
+/**
+ * Bounded backend operations emit fixed operation/status codes to an explicitly
+ * active startup_log.h recorder, never argv, environment, or captured output.
+ * Recording does not initialize itself or change supervision/return semantics.
+ */
 #ifndef CONTAINER_TOOLS_PROCESS_H
 #define CONTAINER_TOOLS_PROCESS_H
 

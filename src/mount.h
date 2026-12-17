@@ -1,4 +1,9 @@
 /* SPDX-License-Identifier: Apache-2.0 OR MIT */
+/**
+ * Environment configuration loading may emit redacted read/validation status
+ * to an explicitly active startup_log.h recorder, without logging option
+ * values. It never begins diagnostic storage or changes configuration results.
+ */
 #ifndef CONTAINER_TOOLS_MOUNT_H
 #define CONTAINER_TOOLS_MOUNT_H
 

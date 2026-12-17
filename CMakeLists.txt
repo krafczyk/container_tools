@@ -90,6 +90,7 @@ add_library(container_tools_json STATIC vendor/yyjson/yyjson.c)
 target_include_directories(container_tools_json PRIVATE vendor/yyjson)
 
 set(CONTAINER_TOOLS_CORE_SOURCES
+  src/startup_log.c
   src/cli.c src/package.c src/config.c src/storage.c src/storage_timeout.c src/mount.c
   src/process.c src/runtime.c src/backend_outer.c src/host_projection.c src/mount_plan.c src/sha256.c
   src/mount_plan_report.c
@@ -143,7 +144,7 @@ install(FILES README.md
   DESTINATION "${CMAKE_INSTALL_DATADIR}/container-tools")
 install(DIRECTORY examples/ DESTINATION "${CMAKE_INSTALL_DATADIR}/container-tools/examples")
 install(DIRECTORY protocols/ DESTINATION "${CMAKE_INSTALL_DATADIR}/container-tools/protocols")
-install(FILES docs/host-execution.md docs/release.md DESTINATION "${CMAKE_INSTALL_DATADIR}/container-tools/docs")
+install(FILES docs/host-execution.md docs/release.md docs/startup-logs.md DESTINATION "${CMAKE_INSTALL_DATADIR}/container-tools/docs")
 install(FILES LICENSE-APACHE LICENSE-MIT
   DESTINATION "${CMAKE_INSTALL_DATADIR}/container-tools/licenses")
 install(FILES vendor/tomlc17/LICENSE
@@ -152,6 +153,23 @@ install(FILES vendor/yyjson/LICENSE
   DESTINATION "${CMAKE_INSTALL_DATADIR}/container-tools/licenses" RENAME yyjson-LICENSE)
 
 if(BUILD_TESTING)
+  add_executable(test_startup_log tests/test_startup_log.c)
+  target_link_libraries(test_startup_log PRIVATE container_tools_test_core)
+  target_include_directories(test_startup_log PRIVATE src vendor/yyjson "${CMAKE_CURRENT_BINARY_DIR}/generated")
+  container_tools_enable_warnings(test_startup_log)
+  add_test(NAME container_tools_startup_log COMMAND test_startup_log)
+  foreach(boundary closed fsize timer fault)
+    add_test(NAME container_tools_startup_log_${boundary}
+      COMMAND test_startup_log --boundary ${boundary})
+    set_tests_properties(container_tools_startup_log_${boundary} PROPERTIES TIMEOUT 10)
+  endforeach()
+  configure_file(tests/test_startup_log.cmake.in
+    "${CMAKE_CURRENT_BINARY_DIR}/test_startup_log.cmake" @ONLY)
+  add_test(NAME container_tools_startup_log_integration COMMAND "${CMAKE_COMMAND}" -P
+    "${CMAKE_CURRENT_BINARY_DIR}/test_startup_log.cmake")
+  set_tests_properties(container_tools_startup_log container_tools_startup_log_integration
+    PROPERTIES TIMEOUT 30)
+
   add_executable(test_cli tests/test_cli.c)
   target_link_libraries(test_cli PRIVATE container_tools_test_core)
   target_include_directories(test_cli PRIVATE src "${CMAKE_CURRENT_BINARY_DIR}/generated")
@@ -285,5 +303,9 @@ if(BUILD_TESTING)
     "${CMAKE_CURRENT_BINARY_DIR}/test_native_instance.cmake" @ONLY)
   add_test(NAME container_tools_native_instance_integration
     COMMAND "${CMAKE_COMMAND}" -P
-            "${CMAKE_CURRENT_BINARY_DIR}/test_native_instance.cmake")
+             "${CMAKE_CURRENT_BINARY_DIR}/test_native_instance.cmake")
+  # Existing CLI fixtures must not create persistent diagnostics in the runner's
+  # home. Recorder-specific fixtures explicitly opt in with isolated data homes.
+  get_property(container_tools_tests DIRECTORY PROPERTY TESTS)
+  set_tests_properties(${container_tools_tests} PROPERTIES ENVIRONMENT "CT_STARTUP_LOG=0")
 endif()

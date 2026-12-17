@@ -1,0 +1,140 @@
+set(work "/tmp/mkchad-v1/container-tools-c11/startup-logs-integration")
+file(REMOVE_RECURSE "${work}")
+file(MAKE_DIRECTORY "${work}/data" "${work}/home" "${work}/bin" "${work}/source/child")
+file(WRITE "${work}/bin/apptainer" "#!/bin/sh\nexit 23\n")
+file(CHMOD "${work}/bin/apptainer" PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE)
+file(WRITE "${work}/mountinfo" "1 0 0:1 / / rw - ext4 root rw\n")
+set(env "@CMAKE_COMMAND@" -E env
+  "HOME=${work}/home" "XDG_DATA_HOME=${work}/data"
+  "XDG_STATE_HOME=${work}/state" "CT_STARTUP_LOG=1" "CT_STARTUP_LOG_DETAILS=0"
+  "CT_DRY_RUN="
+  "PATH=${work}/bin:/usr/bin:/bin" "CT_HOST_PROJECTION_SOURCE_ROOT=${work}/source"
+  "CT_HOST_PROJECTION_MOUNTINFO=${work}/mountinfo"
+  "CT_HOST_PROJECTION_CACHE_ROOT=${work}/cache")
+set(binary "@CMAKE_BINARY_DIR@/container-tools")
+foreach(args "--help" "--version" "exec;--help" "instance;exec;--help" "host;doctor;--help"
+    "mount;plan;location" "host;projection;clear" "mount;plan;clear" "instance;inspect")
+  execute_process(COMMAND ${env} "${binary}" ${args} OUTPUT_QUIET ERROR_QUIET)
+endforeach()
+execute_process(COMMAND ${env} sh "@CMAKE_BINARY_DIR@/ct_exec.sh" --help OUTPUT_QUIET ERROR_QUIET)
+execute_process(COMMAND ${env} CT_DRY_RUN=1 "${binary}" exec --apptainer image private-payload OUTPUT_QUIET ERROR_QUIET)
+execute_process(COMMAND ${env} CT_STARTUP_LOG=0 "${binary}" exec --apptainer --ct-host-root disabled image private-payload
+  RESULT_VARIABLE result OUTPUT_QUIET ERROR_QUIET)
+file(GLOB before "${work}/data/container_tools/startup_logs/*")
+if(before)
+  message(FATAL_ERROR "read-only or dry-run command created diagnostics")
+endif()
+execute_process(COMMAND ${env} XDG_DATA_HOME=/dev/null/no-directory "${binary}" exec
+  --apptainer --ct-host-root disabled image private-payload
+  RESULT_VARIABLE result OUTPUT_VARIABLE output ERROR_VARIABLE error)
+if(NOT result EQUAL 23 OR NOT output STREQUAL "" OR
+    NOT error STREQUAL "container-tools: startup logging unavailable; continuing without startup logs\n")
+  message(FATAL_ERROR "unavailable diagnostic destination changed status/stdout or did not emit its one warning")
+endif()
+execute_process(COMMAND ${env} "${binary}" exec --apptainer --ct-host-root disabled image private-payload
+  RESULT_VARIABLE result OUTPUT_QUIET ERROR_QUIET)
+if(NOT result EQUAL 23)
+  message(FATAL_ERROR "recorder changed payload dispatch status: ${result}")
+endif()
+file(GLOB logs "${work}/data/container_tools/startup_logs/*/events.jsonl")
+list(LENGTH logs count)
+if(NOT count EQUAL 1)
+  message(FATAL_ERROR "expected one native startup generation, found ${count}")
+endif()
+list(GET logs 0 log)
+file(READ "${log}" contents)
+if(NOT contents MATCHES "about-to-exec" OR contents MATCHES "private-payload|${work}")
+  message(FATAL_ERROR "missing dispatch or unredacted startup event")
+endif()
+execute_process(COMMAND ${env} sh "@CMAKE_BINARY_DIR@/ct_exec.sh" --apptainer --ct-host-root disabled image private-payload
+  RESULT_VARIABLE result OUTPUT_QUIET ERROR_QUIET)
+file(GLOB logs "${work}/data/container_tools/startup_logs/*/events.jsonl")
+list(LENGTH logs count)
+if(NOT result EQUAL 23 OR NOT count EQUAL 2)
+  message(FATAL_ERROR "compatibility startup not recorded")
+endif()
+execute_process(COMMAND ${env} "${binary}" --internal-compat wrong-build ct_exec.sh --apptainer image private-payload
+  RESULT_VARIABLE result OUTPUT_QUIET ERROR_QUIET)
+file(GLOB logs "${work}/data/container_tools/startup_logs/*/events.jsonl")
+list(LENGTH logs count)
+if(NOT result EQUAL 78 OR NOT count EQUAL 3)
+  message(FATAL_ERROR "failed compatibility setup not recorded")
+endif()
+execute_process(COMMAND ${env} "${binary}" exec --apptainer image private-payload OUTPUT_QUIET ERROR_QUIET)
+file(GLOB logs "${work}/data/container_tools/startup_logs/*/events.jsonl")
+set(found FALSE)
+foreach(log IN LISTS logs)
+  file(READ "${log}" contents)
+  if(contents MATCHES "fallback" AND contents MATCHES "probe" AND contents MATCHES "opendir")
+    set(found TRUE)
+  endif()
+endforeach()
+if(NOT found)
+  message(FATAL_ERROR "missing failed projection breadcrumbs")
+endif()
+file(WRITE "${work}/bin/apptainer" "#!/bin/sh\necho probe >> '${work}/interrupt-invocations'\nkill -TERM \"$PPID\"\nsleep 5\n")
+file(GLOB before_interrupt "${work}/data/container_tools/startup_logs/*/events.jsonl")
+execute_process(COMMAND ${env} CT_HOST_PROJECTION_CACHE_ROOT=${work}/interrupt-cache
+  "@CMAKE_BINARY_DIR@/test_startup_log" --expect-signal 15
+  "${binary}" exec --apptainer image private-payload
+  RESULT_VARIABLE result OUTPUT_QUIET ERROR_QUIET)
+if(NOT result EQUAL 0)
+  message(FATAL_ERROR "outer interruption lost original signal termination")
+endif()
+file(GLOB logs "${work}/data/container_tools/startup_logs/*/events.jsonl")
+list(REMOVE_ITEM logs ${before_interrupt})
+list(LENGTH logs interrupted_count)
+file(READ "${work}/interrupt-invocations" invocations)
+if(NOT interrupted_count EQUAL 1 OR NOT invocations STREQUAL "probe\n")
+  message(FATAL_ERROR "interrupted outer probe retried or dispatched")
+endif()
+set(found FALSE)
+foreach(log IN LISTS logs)
+  file(READ "${log}" contents)
+  if(contents MATCHES "interrupted" AND contents MATCHES "projection-probe" AND
+      NOT contents MATCHES "about-to-exec" AND
+      NOT contents MATCHES "interrupted[^\n]*\n.*\"event\":\"fallback\"")
+    set(found TRUE)
+  endif()
+endforeach()
+if(NOT found)
+  message(FATAL_ERROR "missing interrupted probe breadcrumb")
+endif()
+execute_process(COMMAND ${env} "${binary}" instance identity --apptainer
+  --ct-instance-root "${work}/instance" -- "${work}/missing-image" private-payload
+  OUTPUT_QUIET ERROR_QUIET)
+execute_process(COMMAND ${env} "${binary}" host doctor --config "${work}/missing-config"
+  OUTPUT_QUIET ERROR_QUIET)
+file(GLOB logs "${work}/data/container_tools/startup_logs/*/events.jsonl")
+set(instance FALSE)
+set(doctor FALSE)
+foreach(log IN LISTS logs)
+  file(READ "${log}" contents)
+  if(contents MATCHES "instance-preparation" AND contents MATCHES "image-begin" AND contents MATCHES "\"event\":\"end\"")
+    set(instance TRUE)
+  endif()
+  if(contents MATCHES "host-doctor" AND contents MATCHES "host-config" AND contents MATCHES "\"result\":125")
+    set(doctor TRUE)
+  endif()
+endforeach()
+if(NOT instance OR NOT doctor)
+  message(FATAL_ERROR "missing failed persistent/nested setup generation")
+endif()
+
+file(WRITE "${work}/bin/apptainer" "#!/bin/sh\nexit 23\n")
+execute_process(COMMAND ${env} XDG_DATA_HOME=${work}/production-seams
+  CT_TEST_STARTUP_LOG_WRITE=partial-eio CT_TEST_STARTUP_LOG_DELAY_MS=10000
+  CT_TEST_STARTUP_LOG_NO_LOCK=1 CT_TEST_STORAGE_DIAGNOSTIC_GUARD_FAIL=1
+  "${binary}" exec --apptainer --ct-host-root disabled image private-payload
+  TIMEOUT 3 RESULT_VARIABLE result OUTPUT_VARIABLE output ERROR_VARIABLE error)
+file(GLOB production_logs "${work}/production-seams/container_tools/startup_logs/*/events.jsonl")
+list(LENGTH production_logs production_count)
+if(NOT result EQUAL 23 OR NOT production_count EQUAL 1 OR
+    NOT output STREQUAL "" OR NOT error STREQUAL "")
+  message(FATAL_ERROR "production executable honored recorder test-only seams")
+endif()
+list(GET production_logs 0 log)
+file(READ "${log}" contents)
+if(NOT contents MATCHES "about-to-exec" OR NOT contents MATCHES "\"retention_locked\":true")
+  message(FATAL_ERROR "production recorder honored fault/locking test seams")
+endif()

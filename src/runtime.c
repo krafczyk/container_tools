@@ -5,6 +5,7 @@
 #include "cli.h"
 #include "host_projection.h"
 #include "mount_plan.h"
+#include "startup_log.h"
 
 #include <errno.h>
 #include <stdbool.h>
@@ -47,6 +48,7 @@ static int ct_runtime_usage(int shell_mode)
 static int ct_runtime_failure(int status, const char *operation,
                               const char *category, const char *action)
 {
+  ct_startup_log_event("foreground", "error", status, errno, category, NULL);
   ct_cli_diagnostic(operation, category, action);
   return status;
 }
@@ -195,6 +197,7 @@ int ct_runtime_foreground_command(int argument_count, char *const arguments[], i
     return ct_runtime_usage(shell_mode);
   }
   backend = ct_runtime_backend_name(arguments[0]);
+  ct_startup_log_event("foreground", "begin", 0, 0, backend, NULL);
   for (index = 1U; index < (size_t)argument_count; ) {
     const char *option = arguments[index];
     if (strcmp(option, "--") == 0) { delimited = 1; payload_index = index + 1U; break; }
@@ -244,6 +247,7 @@ int ct_runtime_foreground_command(int argument_count, char *const arguments[], i
   if (payload_index >= (size_t)argument_count || (bootstrap != NULL && !delimited) || (shell_mode != 0 && bootstrap == NULL && payload_index + 1U != (size_t)argument_count) || (shell_mode == 0 && payload_index + 1U >= (size_t)argument_count && bootstrap != NULL)) return ct_runtime_usage(shell_mode);
   dry = getenv("CT_DRY_RUN") != NULL && getenv("CT_DRY_RUN")[0] != '\0';
   remote = !ct_host_projection_endpoint_is_local(backend);
+  ct_startup_log_event("projection", "endpoint-decision", 0, 0, remote ? "remote-skip" : "local", NULL);
   if (getcwd(cwd, sizeof(cwd)) == NULL) return ct_runtime_failure(125, operation, "working-directory", "change to an accessible working directory and retry");
   { const int projection_status = !dry && !remote ? ct_host_projection_prepare(backend, arguments[payload_index], host_root, refresh, &projection) : 0;
   if (projection_status == 2) return ct_runtime_failure(1, operation, "host-projection", "resolve the prior projection cleanup and retry");
@@ -326,7 +330,11 @@ int ct_runtime_foreground_command(int argument_count, char *const arguments[], i
           ct_runtime_append(command, &command_count, "-i") != 0)) { result = ct_runtime_failure(125, operation, "launcher-capacity", "reduce launcher options and retry"); goto cleanup; }
   }
   if (dry) { ct_runtime_print_dry(command); result = 0; }
-  else result = ct_backend_outer_dispatch(command, command_count);
+  else {
+    ct_startup_log_event("dispatch", "about-to-exec", 0, 0, backend, NULL);
+    result = ct_backend_outer_dispatch(command, command_count);
+    ct_startup_log_event("dispatch", "returned", result, errno, backend, NULL);
+  }
 cleanup:
   for (index = 0U; index < mask_count; ++index) free((void *)masks[index].target);
   return result;

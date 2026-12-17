@@ -1,4 +1,9 @@
 /* SPDX-License-Identifier: Apache-2.0 OR MIT */
+/**
+ * Foreground preparation emits best-effort redacted startup evidence only when
+ * its caller has begun a recorder (startup_log.h); it never initializes storage
+ * itself or changes dispatch/status policy because recording failed.
+ */
 #ifndef CONTAINER_TOOLS_RUNTIME_H
 #define CONTAINER_TOOLS_RUNTIME_H
 

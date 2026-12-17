@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 OR MIT */
 #include "supervisor.h"
+#include "startup_log.h"
 
 #include "supervisor_process.h"
 
@@ -592,6 +593,8 @@ finish:
   if (ct_supervisor_interrupted != 0) {
     const int interrupted = (int)ct_supervisor_interrupted;
     ct_supervisor_interrupted = 0;
+    ct_startup_log_event("nested-probe", "interrupted", 128 + interrupted, 0,
+                        cleanup_failed ? "cleanup-uncertain" : "cleanup-complete", NULL);
     if (raise(interrupted) != 0) {
       return CT_SUPERVISOR_PROBE_INFRASTRUCTURE_FAILURE;
     }

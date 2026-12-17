@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 OR MIT */
 #include "backend_nested.h"
+#include "startup_log.h"
 
 #include "backend_bubblewrap.h"
 #include "backend_proot.h"
@@ -359,10 +360,16 @@ static int ct_nested_probe(enum ct_nested_backend backend,
   *trustworthy = 0;
   *fallback_allowed = 0;
   detail[0] = '\0';
+  ct_startup_log_event("nested-layout", "begin", 0, 0, ct_backend_nested_name(backend), NULL);
   {
     const enum ct_nested_build_result build_result =
         ct_nested_build(backend, request, 1, &command);
+    ct_startup_log_event("nested-layout", "end", (int)build_result,
+                        build_result == CT_NESTED_BUILD_INTERNAL_FAILURE ? errno : 0,
+                        ct_backend_nested_name(backend), NULL);
     if (build_result != CT_NESTED_BUILD_OK) {
+      ct_startup_log_event("nested-probe", "not-launched", 125, 0,
+                          build_result == CT_NESTED_BUILD_UNSUPPORTED ? "planner-rejected" : "planner-failed", NULL);
       const char *cause = command.layout_detail;
       if (cause == NULL) cause = build_result == CT_NESTED_BUILD_UNSUPPORTED
           ? "selected root or projections cannot be represented" : "could not construct probe command";
@@ -375,22 +382,28 @@ static int ct_nested_probe(enum ct_nested_backend backend,
   }
 #ifdef CT_SUPERVISOR_TEST_SEAM
   if (getenv("CT_TEST_NESTED_INFRASTRUCTURE_FAILURE") != NULL) {
+    ct_startup_log_event("nested-probe", "infrastructure-failed", 125, 0, "test-seam", NULL);
     (void)snprintf(detail, CT_NESTED_DETAIL_MAX, "probe supervision or cleanup failed");
     ct_nested_command_destroy(&command);
     return 125;
   }
 #endif
+  ct_startup_log_event("nested-probe", "begin", 0, 0, ct_backend_nested_name(backend), NULL);
   completion = ct_supervisor_probe_environment_detailed(
       command.arguments, 5000U, request->environment, request->environment_count,
       &result);
   ct_nested_command_destroy(&command);
   if (completion != CT_SUPERVISOR_PROBE_COMPLETED ||
       result.infrastructure_failed != 0) {
+    ct_startup_log_event("nested-probe", "infrastructure-failed", 125, 0, "cleanup-uncertain", NULL);
     (void)snprintf(detail, CT_NESTED_DETAIL_MAX, "probe supervision or cleanup failed");
     return 125;
   }
   *trustworthy = 1;
   *fallback_allowed = result.interrupted == 0;
+  ct_startup_log_event("nested-probe",
+                      result.interrupted ? "interrupted" : result.status == 124 ? "timeout" : "end",
+                      result.status, 0, ct_backend_nested_name(backend), NULL);
   if (result.status != 0) {
     (void)snprintf(detail, CT_NESTED_DETAIL_MAX, "semantic probe returned status %d", result.status);
   }
@@ -439,30 +452,36 @@ int ct_backend_nested_diagnose(
     char tool[CT_HOST_PATH_MAX];
     int probe;
     report->backend = backend;
+    ct_startup_log_event("nested-lookup", "begin", 0, 0, ct_backend_nested_name(backend), NULL);
     report->installed = backend == CT_NESTED_BACKEND_REWRITE
                              ? 1
                              : ct_nested_resolve_tool(
                                    ct_nested_tool(request, backend), tool) == 0;
     report->eligible = ct_nested_eligible(backend, request, allow_rewrite);
+    ct_startup_log_event("nested-lookup", "end", !report->installed, 0, ct_backend_nested_name(backend), NULL);
     report->operational = CT_NESTED_OPERATIONAL_NOT_PROBED;
     if (report->eligible == 0) {
       report->reason_code = backend == CT_NESTED_BACKEND_REWRITE
                                 ? "degradation-not-authorized"
                                 : "incompatible-profile";
+      ct_startup_log_event("nested-selection", "skip", 0, 0, report->reason_code, NULL);
       continue;
     }
     if (earlier_ready != 0) {
       report->reason_code = "earlier-backend-ready";
+      ct_startup_log_event("nested-selection", "skip", 0, 0, report->reason_code, NULL);
       continue;
     }
     if (report->installed == 0) {
       report->operational = CT_NESTED_OPERATIONAL_NO;
       report->reason_code = "not-installed";
+      ct_startup_log_event("nested-selection", "skip", 0, 0, report->reason_code, NULL);
       continue;
     }
     if (backend == CT_NESTED_BACKEND_REWRITE) {
       report->operational = CT_NESTED_OPERATIONAL_YES;
       report->reason_code = "ready";
+      ct_startup_log_event("nested-selection", "ready", 0, 0, ct_backend_nested_name(backend), NULL);
       continue;
     }
     {
@@ -503,15 +522,18 @@ int ct_backend_nested_blocked(
     report->backend = backend;
     {
       char tool[CT_HOST_PATH_MAX];
+      ct_startup_log_event("nested-lookup", "begin", 0, 0, ct_backend_nested_name(backend), NULL);
       report->installed = backend == CT_NESTED_BACKEND_REWRITE
                               ? 1
                               : ct_nested_resolve_tool(
                                         ct_nested_tool(request, backend), tool) ==
-                                    0;
+                                         0;
+      ct_startup_log_event("nested-lookup", "end", !report->installed, 0, ct_backend_nested_name(backend), NULL);
     }
     report->eligible = 0;
     report->operational = CT_NESTED_OPERATIONAL_NOT_PROBED;
     report->reason_code = reason_code;
+    ct_startup_log_event("nested-selection", "skip", 0, 0, reason_code, NULL);
   }
   return 0;
 }
@@ -548,6 +570,7 @@ int ct_backend_nested_execute_detailed(
     int result;
     if (!ct_nested_forced(forced, backend)) continue;
     if (ct_nested_eligible(backend, request, allow_rewrite) == 0) {
+      ct_startup_log_event("nested-selection", "skip", 125, 0, "policy-denied", NULL);
       outcomes[(size_t)backend].reason_code =
           strcmp(request->profile->semantics, "rewrite") == 0
               ? "not-requested"
@@ -561,7 +584,9 @@ int ct_backend_nested_execute_detailed(
     }
     frozen = *request;
     if (backend != CT_NESTED_BACKEND_REWRITE) {
+      ct_startup_log_event("nested-lookup", "begin", 0, 0, ct_backend_nested_name(backend), NULL);
       if (ct_nested_resolve_tool(ct_nested_tool(request, backend), tool) != 0) {
+        ct_startup_log_event("nested-lookup", "end", 1, errno, ct_backend_nested_name(backend), NULL);
         outcomes[(size_t)backend].installed = 0;
         outcomes[(size_t)backend].eligible = 1;
         outcomes[(size_t)backend].operational = CT_NESTED_OPERATIONAL_NO;
@@ -574,6 +599,7 @@ int ct_backend_nested_execute_detailed(
         continue;
       }
       outcomes[(size_t)backend].installed = 1;
+      ct_startup_log_event("nested-lookup", "end", 0, 0, ct_backend_nested_name(backend), tool);
       outcomes[(size_t)backend].eligible = 1;
       if (backend == CT_NESTED_BACKEND_BUBBLEWRAP) frozen.bubblewrap_path = tool;
       else frozen.proot_path = tool;
@@ -601,10 +627,14 @@ int ct_backend_nested_execute_detailed(
           return 125;
         }
         if (fallback_allowed == 0) return probe;
+        ct_startup_log_event("nested-selection", "fallback", probe, 0, ct_backend_nested_name(backend), NULL);
         continue;
       }
     }
-    if (ct_nested_build(backend, &frozen, 0, &command) != 0) {
+    ct_startup_log_event("nested-layout", "dispatch-begin", 0, 0, ct_backend_nested_name(backend), NULL);
+    result = (int)ct_nested_build(backend, &frozen, 0, &command);
+    ct_startup_log_event("nested-layout", "dispatch-end", result, result != 0 ? errno : 0, ct_backend_nested_name(backend), NULL);
+    if (result != 0) {
       ct_nested_command_destroy(&command);
       if (failure != NULL) *failure = CT_NESTED_PRE_DISPATCH_COMMAND_BUILD;
       return 125;
@@ -622,8 +652,10 @@ int ct_backend_nested_execute_detailed(
       if (failure != NULL) *failure = CT_NESTED_PRE_DISPATCH_DIAGNOSTIC_OUTPUT;
       return 125;
     }
+    ct_startup_log_event("dispatch", "about-to-exec", 0, 0, ct_backend_nested_name(backend), NULL);
     result = ct_process_exec(command.arguments, request->environment,
                             request->environment_count);
+    ct_startup_log_event("dispatch", "returned", result, errno, ct_backend_nested_name(backend), NULL);
     ct_nested_command_destroy(&command);
     return result;
   }

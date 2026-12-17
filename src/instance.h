@@ -1,4 +1,9 @@
 /* SPDX-License-Identifier: Apache-2.0 OR MIT */
+/**
+ * Persistent startup APIs may emit best-effort stage/status evidence to an
+ * explicitly active startup_log.h recorder. Recording is not initialized here
+ * and is never liveness, recovery, identity, or process-signaling authority.
+ */
 #ifndef CONTAINER_TOOLS_INSTANCE_H
 #define CONTAINER_TOOLS_INSTANCE_H
 

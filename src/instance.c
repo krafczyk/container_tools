@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 OR MIT */
 #include "instance.h"
+#include "startup_log.h"
 
 #include "backend_outer.h"
 #include "cli.h"
@@ -112,12 +113,14 @@ enum ct_instance_prepare_status {
 
 static void ct_instance_diagnostic(const char *category, const char *action)
 {
+  ct_startup_log_event("instance", "error", 1, errno, category, NULL);
   ct_cli_diagnostic("persistent instance", category, action);
 }
 
 static void ct_instance_recovery_diagnostic(const char *category,
                                             const char *action)
 {
+  ct_startup_log_event("instance-recovery", "error", 1, errno, category, NULL);
   ct_cli_diagnostic("persistent instance recovery", category, action);
 }
 
@@ -660,6 +663,7 @@ static enum ct_instance_prepare_status ct_instance_prepare(
   size_t group_count = 0U, index;
   enum ct_instance_prepare_status result = CT_INSTANCE_PREPARE_INTERNAL;
 
+  ct_startup_log_event("instance-preparation", "begin", 0, 0, NULL, NULL);
   memset(prepared, 0, sizeof(*prepared));
   prepared->mounts = calloc(CT_INSTANCE_MOUNT_MAX, sizeof(*prepared->mounts));
   entries = calloc(CT_INSTANCE_MOUNT_MAX, sizeof(*entries));
@@ -678,6 +682,7 @@ static enum ct_instance_prepare_status ct_instance_prepare(
     result = CT_INSTANCE_PREPARE_CWD;
     goto done;
   }
+  ct_startup_log_event("instance-preparation", "image-begin", 0, 0, "realpath-stat", request->image);
   if (realpath(request->image, prepared->image_real) == NULL ||
       !ct_instance_regular_file(prepared->image_real) ||
       access(prepared->image_real, R_OK) != 0 ||
@@ -686,6 +691,7 @@ static enum ct_instance_prepare_status ct_instance_prepare(
     result = CT_INSTANCE_PREPARE_IMAGE;
     goto done;
   }
+  ct_startup_log_event("instance-preparation", "image-end", 0, 0, NULL, request->image);
   if (gethostname(host, sizeof(host)) != 0 || ct_instance_user(prepared->user) != 0 ||
       snprintf(uid, sizeof(uid), "%lu", (unsigned long)geteuid()) >= (int)sizeof(uid) ||
       snprintf(gid, sizeof(gid), "%lu", (unsigned long)getegid()) >= (int)sizeof(gid)) goto done;
@@ -928,6 +934,8 @@ done:
   free(projection_fields);
   free(group_values);
   free(detected_paths);
+  ct_startup_log_event("instance-preparation", "end", (int)result,
+                      result != CT_INSTANCE_PREPARE_OK ? errno : 0, NULL, NULL);
   if (result != CT_INSTANCE_PREPARE_OK) ct_instance_prepared_free(prepared);
   return result;
 }
@@ -1078,7 +1086,13 @@ static int ct_instance_probe(const struct ct_instance_request *request,
   command[count++] = (char *)digest;
   command[count++] = (char *)(nonce == NULL ? "" : nonce);
   command[count] = NULL;
-  return ct_process_run_operation_quiet(command, "instance-probe");
+  ct_startup_log_event("instance-liveness", "begin", 0, 0, nonce != NULL ? "pending-nonce" : "profile", NULL);
+  {
+    const int result = ct_process_run_operation_quiet(command, "instance-probe");
+    ct_startup_log_event("instance-liveness", "end", result, 0,
+                        result == 0 ? "ready" : result == 42 ? "identity-mismatch" : result == 124 ? "timeout" : "not-ready", NULL);
+    return result;
+  }
 }
 
 static int ct_instance_absent(const struct ct_instance_request *request,
@@ -1306,7 +1320,9 @@ static int ct_instance_payload(const struct ct_instance_request *request,
     ct_instance_print_dry(command);
     result = 0;
   } else {
+    ct_startup_log_event("dispatch", "about-to-exec", 0, 0, "persistent-instance", NULL);
     result = ct_backend_outer_dispatch(command, count);
+    ct_startup_log_event("dispatch", "returned", result, errno, "persistent-instance", NULL);
   }
   free(command);
   return result;
@@ -1378,8 +1394,13 @@ int ct_instance_command(int argument_count, char *const arguments[], int identit
                       "use 'container-tools instance exec --help' for valid syntax");
     return 1;
   }
+  ct_startup_log_event("runtime-config", "begin", 0, 0, NULL, NULL);
   if (ct_runtime_config_load_environment(&config) != CT_CONFIG_OK ||
-      ct_storage_select_runtime(request.backend, &config) != 0) return 1;
+      ct_storage_select_runtime(request.backend, &config) != 0) {
+    ct_startup_log_event("runtime-config", "end", 1, errno, "failed", NULL);
+    return 1;
+  }
+  ct_startup_log_event("runtime-config", "end", 0, 0, NULL, NULL);
   if (
       unsetenv("SINGULARITY_BIND") != 0 || unsetenv("SINGULARITY_BINDPATH") != 0 ||
       unsetenv("SINGULARITY_MOUNT") != 0 || unsetenv("APPTAINER_BIND") != 0 ||
@@ -1426,7 +1447,10 @@ int ct_instance_command(int argument_count, char *const arguments[], int identit
                       "restore stable image and bootstrap assets, then retry");
     goto done;
   }
+  ct_startup_log_event("instance-lock", "begin", 0, 0, NULL, NULL);
   lock_status = ct_state_lock(request.root, prepared.name, &lock);
+  ct_startup_log_event("instance-lock", "end", (int)lock_status,
+                      lock_status != CT_STATE_LOCK_OK ? errno : 0, NULL, NULL);
   if (lock_status != CT_STATE_LOCK_OK) {
     if (lock_status == CT_STATE_LOCK_TIMEOUT) {
       ct_cli_diagnostic("persistent instance lock", "contention",
@@ -1444,6 +1468,7 @@ int ct_instance_command(int argument_count, char *const arguments[], int identit
   }
   errno = 0;
   if (ct_storage_timeout_lstat(pending_path, &pending_status) == 0) {
+    ct_startup_log_event("instance-recovery", "begin", 0, 0, "pending-journal", NULL);
     if (ct_state_pending_read(pending_path, prepared.name, prepared.digest,
                               &pending) != 0) {
       ct_instance_recovery_diagnostic("pending-journal",
@@ -1484,6 +1509,7 @@ int ct_instance_command(int argument_count, char *const arguments[], int identit
       goto done;
     } else {
       pending_restart = 1;
+      ct_startup_log_event("instance-recovery", "restart", 0, 0, "confirmed-absent", NULL);
     }
   } else if (errno != ENOENT) {
     ct_instance_recovery_diagnostic("pending-journal-recovery",
@@ -1523,7 +1549,9 @@ int ct_instance_command(int argument_count, char *const arguments[], int identit
         goto done;
       }
     }
+    ct_startup_log_event("instance-start", "begin", 0, 0, NULL, NULL);
     start_result = ct_instance_start(&request, &prepared, pending_path);
+    ct_startup_log_event("instance-start", "end", start_result, 0, NULL, NULL);
     if (ct_instance_interrupted(start_result)) {
       result = start_result;
       goto done;

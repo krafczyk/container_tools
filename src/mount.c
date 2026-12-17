@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 OR MIT */
 #include "mount.h"
 #include "cli.h"
+#include "startup_log.h"
 
 #include <errno.h>
 #include <stdbool.h>
@@ -333,7 +334,7 @@ int ct_mount_detect_command(int argument_count, char *const arguments[])
   return 0;
 }
 
-enum ct_mount_environment_status ct_mount_load_environment(
+static enum ct_mount_environment_status ct_mount_load_environment_impl(
     struct ct_mount_options *options)
 {
   char config_path[CT_MOUNT_PATH_MAX];
@@ -356,7 +357,10 @@ enum ct_mount_environment_status ct_mount_load_environment(
             (int)sizeof(config_path)) return CT_MOUNT_ENVIRONMENT_CONFIG_OPTIONS;
     configured = config_path;
   }
+  ct_startup_log_event("mount-config", "begin", 0, 0, "read", configured);
   status = ct_mount_read_tokens(configured, file_contents, file_tokens, &file_count);
+  ct_startup_log_event("mount-config", "end", (int)status, status == CT_MOUNT_IO ? errno : 0,
+                      status == CT_MOUNT_NOT_FOUND ? "absent" : "read", configured);
   if (status == CT_MOUNT_NOT_FOUND) {
     file_count = 0U;
   } else if (status == CT_MOUNT_IO) {
@@ -368,6 +372,7 @@ enum ct_mount_environment_status ct_mount_load_environment(
       file_tokens, file_count, CT_MOUNT_ENVIRONMENT_CONFIG_OPTIONS,
       CT_MOUNT_ENVIRONMENT_CONFIG_ADD_PATH,
       CT_MOUNT_ENVIRONMENT_CONFIG_CT_BIND);
+  ct_startup_log_event("mount-config", "validation", (int)environment_status, 0, "file-options", NULL);
   if (environment_status != CT_MOUNT_ENVIRONMENT_OK) return environment_status;
   if (extra != NULL && extra[0] != '\0') {
     if (snprintf(extra_contents, sizeof(extra_contents), "%s", extra) >=
@@ -380,6 +385,7 @@ enum ct_mount_environment_status ct_mount_load_environment(
       extra_tokens, extra_count, CT_MOUNT_ENVIRONMENT_EXTRA_OPTIONS,
       CT_MOUNT_ENVIRONMENT_EXTRA_ADD_PATH,
       CT_MOUNT_ENVIRONMENT_EXTRA_CT_BIND);
+  ct_startup_log_event("mount-config", "validation", (int)environment_status, 0, "extra-options", NULL);
   if (environment_status != CT_MOUNT_ENVIRONMENT_OK) return environment_status;
   if (ct_mount_format_args(file_tokens, file_count, extra_tokens, extra_count,
                             options->contents, sizeof(options->contents)) != CT_MOUNT_OK ||
@@ -388,6 +394,16 @@ enum ct_mount_environment_status ct_mount_load_environment(
     return CT_MOUNT_ENVIRONMENT_COMBINED_OPTIONS;
   }
   return CT_MOUNT_ENVIRONMENT_OK;
+}
+
+enum ct_mount_environment_status ct_mount_load_environment(
+    struct ct_mount_options *options)
+{
+  enum ct_mount_environment_status result;
+  ct_startup_log_event("mount-config", "load-begin", 0, 0, "effective-options", NULL);
+  result = ct_mount_load_environment_impl(options);
+  ct_startup_log_event("mount-config", "load-end", (int)result, 0, "effective-options", NULL);
+  return result;
 }
 
 enum ct_mount_environment_status ct_mount_collect_environment(

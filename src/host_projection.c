@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 OR MIT */
 #include "host_projection.h"
+#include "startup_log.h"
 
 #include "backend_outer.h"
 #include "sha256.h"
@@ -308,7 +309,10 @@ static int ct_entry_add(struct ct_host_projection *selection, const char *source
   const char *relative;
   char *target;
   size_t index;
-  if (ct_projection_path_excluded(exclusions, source)) return 0;
+  if (ct_projection_path_excluded(exclusions, source)) {
+    ct_startup_log_event("projection-scan", "skip", 0, 0, "excluded", source);
+    return 0;
+  }
   if (root == NULL || root[0] == '\0') root = "/";
   if (selection->entry_count == CT_HOST_PROJECTION_MAX_ENTRIES || !ct_host_projection_source_is_eligible(source, NULL) ||
       ct_root_relative(source, root, &relative) != 0) { (void)snprintf(selection->completeness, sizeof(selection->completeness), "partial"); return 0; }
@@ -319,10 +323,16 @@ static int ct_entry_add(struct ct_host_projection *selection, const char *source
     return 1;
   }
 #endif
+  ct_startup_log_event("projection-scan", "begin", 0, 0, "realpath", source);
   target = realpath(source, resolved);
+  ct_startup_log_event("projection-scan", "end", target == NULL, target == NULL ? errno : 0, "realpath", source);
   if (target == NULL) return ct_projection_omittable_error(errno) ? 0 : 1;
-  if (ct_storage_timeout_stat(source, &status) != 0)
-    return ct_projection_omittable_error(errno) ? 0 : 1;
+  ct_startup_log_event("projection-scan", "begin", 0, 0, "stat", source);
+  {
+    const int result = ct_storage_timeout_stat(source, &status);
+    ct_startup_log_event("projection-scan", "end", result, result != 0 ? errno : 0, "stat", source);
+    if (result != 0) return ct_projection_omittable_error(errno) ? 0 : 1;
+  }
   if (!ct_host_projection_source_is_eligible(target, NULL) ||
       ct_projection_path_excluded(exclusions, target)) return 0;
   for (index = 0U; index < selection->entry_count; ++index) if (strcmp(selection->entries[index].source, source) == 0) return 0;
@@ -349,7 +359,10 @@ static int ct_build_direct(struct ct_host_projection *selection,
   size_t count, index;
   if (root == NULL || root[0] == '\0') root = "/";
   /* A root bind would expose excluded descendants even without enumerating them. */
-  if (exclusions->count != 0U) return 1;
+  if (exclusions->count != 0U) {
+    ct_startup_log_event("projection", "direct-skipped", 1, 0, "excluded-descendants", NULL);
+    return 1;
+  }
   selection->entry_count = 0U; (void)snprintf(selection->completeness, sizeof(selection->completeness), "complete");
   mounts = calloc(CT_HOST_CACHE_MAX_PAIRS, sizeof(*mounts));
   if (mounts == NULL || ct_mountinfo_read(mounts, &count) != 0 || ct_entry_add(selection, root, exclusions) != 0) { free(mounts); return 1; }
@@ -379,10 +392,15 @@ static int ct_build_fallback_branch(struct ct_host_projection *selection, const 
   DIR *directory;
   struct dirent *entry;
   if (!ct_host_projection_source_is_eligible(source, NULL) ||
-      ct_projection_path_excluded(exclusions, source)) return 0;
+      ct_projection_path_excluded(exclusions, source)) {
+    ct_startup_log_event("projection-scan", "skip", 0, 0, "excluded", source);
+    return 0;
+  }
   if (!ct_fallback_has_excluded_descendant(mounts, count, source, exclusions)) return ct_entry_add(selection, source, exclusions);
   if (depth >= 64U || *visited >= CT_HOST_FALLBACK_MAX_VISITED) { (void)snprintf(selection->completeness, sizeof(selection->completeness), "partial"); return 0; }
+  ct_startup_log_event("projection-scan", "begin", 0, 0, "opendir", source);
   directory = ct_storage_timeout_opendir(source);
+  ct_startup_log_event("projection-scan", "end", directory == NULL, directory == NULL ? errno : 0, "opendir", source);
   if (directory == NULL) return ct_projection_omittable_error(errno) ? 0 : 1;
   errno = 0;
   while ((entry = ct_storage_timeout_readdir(directory)) != NULL) {
@@ -407,9 +425,16 @@ static int ct_build_fallback(struct ct_host_projection *selection,
   size_t count, visited = 0U;
   if (root == NULL || root[0] == '\0') root = "/";
   selection->entry_count = 0U; (void)snprintf(selection->completeness, sizeof(selection->completeness), "complete");
-  if (ct_projection_path_excluded(exclusions, root)) return 0;
+  if (ct_projection_path_excluded(exclusions, root)) {
+    ct_startup_log_event("projection-scan", "skip", 0, 0, "excluded", root);
+    return 0;
+  }
   mounts = calloc(CT_HOST_CACHE_MAX_PAIRS, sizeof(*mounts));
-  if (mounts == NULL || ct_mountinfo_read(mounts, &count) != 0 || (directory = ct_storage_timeout_opendir(root)) == NULL) { free(mounts); return 1; }
+  if (mounts == NULL || ct_mountinfo_read(mounts, &count) != 0) { free(mounts); return 1; }
+  ct_startup_log_event("projection-scan", "begin", 0, 0, "opendir", root);
+  directory = ct_storage_timeout_opendir(root);
+  ct_startup_log_event("projection-scan", "end", directory == NULL, directory == NULL ? errno : 0, "opendir", root);
+  if (directory == NULL) { free(mounts); return 1; }
   errno = 0;
   while ((entry = ct_storage_timeout_readdir(directory)) != NULL) {
     char child[CT_HOST_PATH_MAX];
@@ -456,11 +481,22 @@ static int ct_probe_sources_current(const struct ct_host_projection *selection)
   for (index = 0U; index < selection->entry_count; ++index) {
     struct stat status;
     char resolved[CT_HOST_PATH_MAX];
-    if (realpath(selection->entries[index].source, resolved) == NULL ||
-        ct_storage_timeout_stat(selection->entries[index].source, &status) != 0 ||
-        strcmp(resolved, selection->entries[index].target) != 0 ||
+    char *target;
+    int result;
+    const char *source = selection->entries[index].source;
+    ct_startup_log_event("source-revalidation", "begin", 0, 0, "realpath", source);
+    target = realpath(source, resolved);
+    ct_startup_log_event("source-revalidation", "end", target == NULL, target == NULL ? errno : 0, "realpath", source);
+    if (target == NULL) return 1;
+    ct_startup_log_event("source-revalidation", "begin", 0, 0, "stat", source);
+    result = ct_storage_timeout_stat(source, &status);
+    ct_startup_log_event("source-revalidation", "end", result, result != 0 ? errno : 0, "stat", source);
+    if (result != 0 || strcmp(resolved, selection->entries[index].target) != 0 ||
         !ct_host_projection_source_is_eligible(selection->entries[index].source, NULL) ||
-        !ct_host_projection_source_is_eligible(resolved, NULL)) return 1;
+        !ct_host_projection_source_is_eligible(resolved, NULL)) {
+      ct_startup_log_event("source-revalidation", "invalid", 1, 0, "changed-or-ineligible", source);
+      return 1;
+    }
   }
   return 0;
 }
@@ -485,7 +521,11 @@ static int ct_probe_projection(const char *backend, const char *image, const str
   size_t argument_count = 0U, index;
   int created = 0, result, terminal = 0;
 
-  if (image == NULL || image[0] == '\0' || ct_probe_sources_current(selection) != 0 || ct_probe_nonce(nonce_path, nonce) != 0) return 1;
+  if (image == NULL || image[0] == '\0' || ct_probe_sources_current(selection) != 0 || ct_probe_nonce(nonce_path, nonce) != 0) {
+    ct_startup_log_event("projection-probe", "not-launched", 1, errno, "preparation-failed", NULL);
+    return 1;
+  }
+  ct_startup_log_event("projection-probe", "begin", 0, 0, backend, NULL);
   if (snprintf(name, sizeof(name), "ct-host-projection-%lu-%s", (unsigned long)geteuid(), nonce) >= (int)sizeof(name)) { (void)ct_storage_timeout_unlink(nonce_path); return 1; }
   if (strcmp(backend, "docker") == 0 || strcmp(backend, "podman") == 0) {
     arguments[argument_count++] = (char *)backend; arguments[argument_count++] = "create";
@@ -545,6 +585,7 @@ static int ct_probe_projection(const char *backend, const char *image, const str
     if (ct_process_run_operation(remove, "cleanup") != 0) terminal = 1;
   }
   (void)ct_storage_timeout_unlink(nonce_path);
+  ct_startup_log_event("projection-probe", "end", result, 0, terminal ? "cleanup-uncertain" : "executed", NULL);
   return terminal ? 2 : (result == 0 ? 0 : 1);
 done:
   if (created) {
@@ -552,6 +593,7 @@ done:
     if (ct_process_run_operation(remove, "cleanup") != 0) terminal = 1;
   }
   (void)ct_storage_timeout_unlink(nonce_path);
+  ct_startup_log_event("projection-probe", "end", 1, 0, terminal ? "cleanup-uncertain" : "setup-or-create-failed", NULL);
   return terminal ? 2 : 1;
 }
 
@@ -1113,14 +1155,31 @@ int ct_host_projection_prepare(const char *backend, const char *image, const cha
   struct ct_projection_exclusions exclusions;
   if (backend == NULL || image == NULL || mode == NULL || selection == NULL || (strcmp(mode, "auto") != 0 && strcmp(mode, "required") != 0 && strcmp(mode, "disabled") != 0)) return 1;
   memset(selection, 0, sizeof(*selection)); ct_group_mode(backend, selection->group_mode);
-  if (strcmp(mode, "disabled") == 0) return ct_host_projection_set_none(backend, selection);
+  ct_startup_log_event("projection", "begin", 0, 0, backend, NULL);
+  if (strcmp(mode, "disabled") == 0) {
+    const int result = ct_host_projection_set_none(backend, selection);
+    ct_startup_log_event("projection", "end", result, 0, "disabled", NULL);
+    return result;
+  }
   if (!ct_host_projection_endpoint_is_local(backend)) return 1;
-  if (ct_projection_exclusions_load(&exclusions) != 0 ||
-      ct_projection_cache_key(backend, image, key, &exclusions) != 0) return 1;
-  if (ct_cache_lock(key, &locks) != 0) return 1;
+  if (ct_projection_exclusions_load(&exclusions) != 0) return 1;
+  ct_startup_log_event("projection-cache", "key-begin", 0, 0, NULL, NULL);
+  {
+    const int result = ct_projection_cache_key(backend, image, key, &exclusions);
+    ct_startup_log_event("projection-cache", "key-end", result, result != 0 ? errno : 0, NULL, NULL);
+    if (result != 0) return 1;
+  }
+  ct_startup_log_event("projection-cache", "lock-begin", 0, 0, NULL, NULL);
+  {
+    const int result = ct_cache_lock(key, &locks);
+    ct_startup_log_event("projection-cache", "lock-end", result, result != 0 ? errno : 0, NULL, NULL);
+    if (result != 0) return 1;
+  }
   cache_status = refresh ? 1 : ct_cache_read(key, selection, &exclusions);
   if (cache_status == 0 && exclusions.count != 0U &&
       strcmp(selection->strategy, "direct") == 0) cache_status = 2;
+  ct_startup_log_event("projection-cache", "decision", cache_status, 0,
+                      refresh ? "refresh" : cache_status == 0 ? "hit" : cache_status == 2 ? "invalid" : "miss", NULL);
   /* Cache bytes are advisory. An unrecognized record becomes a cold miss and
    * remains untouched until a complete current selection is ready to publish. */
   if (cache_status == 2) {
@@ -1133,22 +1192,42 @@ int ct_host_projection_prepare(const char *backend, const char *image, const cha
   if (cache_hit && ct_probe_sources_current(selection) != 0) goto failed;
   if (!cache_hit) {
     if (strcmp(backend, "docker") == 0 || strcmp(backend, "podman") == 0) {
-      const int probe = ct_build_direct(selection, &exclusions) == 0 && selection->entry_count != 0U ? ct_probe_projection(backend, image, selection) : 1;
+      ct_startup_log_event("projection", "discovery-begin", 0, 0, "direct", NULL);
+      const int built = ct_build_direct(selection, &exclusions);
+      const int probe = built == 0 && selection->entry_count != 0U ? ct_probe_projection(backend, image, selection) : 1;
+      if (built != 0 || selection->entry_count == 0U)
+        ct_startup_log_event("projection-probe", "not-launched", 1, 0, "planner-rejected-or-empty", NULL);
+      ct_startup_log_event("projection", "discovery-end", probe, 0, "direct", NULL);
       if (probe == 0) (void)snprintf(selection->strategy, sizeof(selection->strategy), "direct");
       else if (probe == 2) { terminal_failure = 1; goto failed; }
     }
     if (selection->strategy[0] == '\0') {
-      const int probe = ct_build_fallback(selection, &exclusions) == 0 && selection->entry_count != 0U ? ct_probe_projection(backend, image, selection) : 1;
+      ct_startup_log_event("projection", "discovery-begin", 0, 0, "fallback", NULL);
+      const int built = ct_build_fallback(selection, &exclusions);
+      const int probe = built == 0 && selection->entry_count != 0U ? ct_probe_projection(backend, image, selection) : 1;
+      if (built != 0 || selection->entry_count == 0U)
+        ct_startup_log_event("projection-probe", "not-launched", 1, 0, "planner-rejected-or-empty", NULL);
+      ct_startup_log_event("projection", "discovery-end", probe, 0, "fallback", NULL);
       if (probe == 0) (void)snprintf(selection->strategy, sizeof(selection->strategy), "fallback");
       else if (probe == 2) { terminal_failure = 1; goto failed; }
     }
     if (selection->strategy[0] == '\0' &&
         ct_host_projection_set_none(backend, selection) != 0) goto failed;
-    if (ct_probe_sources_current(selection) != 0 || ct_cache_write(key, selection) != 0) goto failed;
+    if (ct_probe_sources_current(selection) != 0) goto failed;
+    ct_startup_log_event("projection-cache", "publication-begin", 0, 0, NULL, NULL);
+    {
+      const int result = ct_cache_write(key, selection);
+      ct_startup_log_event("projection-cache", "publication-end", result, result != 0 ? errno : 0, NULL, NULL);
+      if (result != 0) goto failed;
+    }
   }
+  ct_startup_log_event("projection", "selection", 0, 0, selection->strategy, NULL);
+  ct_startup_log_event("projection", "end", 0, 0, selection->completeness, NULL);
   ct_cache_locks_release(&locks);
   return 0;
 failed:
+  ct_startup_log_event("projection", "end", terminal_failure ? 2 : 1, errno,
+                      terminal_failure ? "cleanup-uncertain" : "failed", NULL);
   ct_cache_locks_release(&locks);
   return terminal_failure ? 2 : 1;
 }

@@ -1,4 +1,9 @@
 /* SPDX-License-Identifier: Apache-2.0 OR MIT */
+/**
+ * Layout construction emits fixed failure reasons and source-access boundaries
+ * to an explicitly active startup_log.h recorder. Paths require detail opt-in;
+ * recording failures never affect layout results or initialize storage here.
+ */
 #ifndef CONTAINER_TOOLS_BACKEND_BUBBLEWRAP_H
 #define CONTAINER_TOOLS_BACKEND_BUBBLEWRAP_H
 

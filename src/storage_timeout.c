@@ -22,6 +22,7 @@ struct ct_storage_timeout {
 };
 
 static volatile sig_atomic_t ct_storage_timeout_expired;
+static int ct_storage_timeout_compound_active;
 
 static void ct_storage_timeout_signal(int signal_number)
 {
@@ -178,11 +179,46 @@ int ct_storage_timeout_call(int (*operation)(void *), void *context)
     return -1;
   }
   if (ct_storage_timeout_begin(&timeout) != 0) return -1;
+  ct_storage_timeout_compound_active = 1;
   result = operation(context);
+  ct_storage_timeout_compound_active = 0;
   operation_errno = errno;
   if (ct_storage_timeout_end(&timeout) != 0) return -1;
   errno = operation_errno;
   return result;
+}
+
+void ct_storage_timeout_diagnostic_call(void (*operation)(void *), void *context)
+{
+  const int saved_errno = errno;
+  const struct itimerval stopped = {{0, 0}, {0, 0}};
+  struct itimerval remaining;
+  sigset_t blocked, previous;
+  if (operation == NULL) goto complete;
+  if (!ct_storage_timeout_compound_active) {
+    operation(context);
+    goto complete;
+  }
+#ifdef CT_STORAGE_TIMEOUT_TEST_SEAM
+  if (getenv("CT_TEST_STORAGE_DIAGNOSTIC_GUARD_FAIL") != NULL) goto complete;
+#endif
+  if (sigemptyset(&blocked) != 0 || sigaddset(&blocked, SIGALRM) != 0 ||
+      sigprocmask(SIG_BLOCK, &blocked, &previous) != 0) goto complete;
+  /* Atomically capture the actual remaining budget. A pending/handled alarm is
+   * not consumed: layout work that already expired must still fail. */
+  if (setitimer(ITIMER_REAL, &stopped, &remaining) != 0) {
+    (void)sigprocmask(SIG_SETMASK, &previous, NULL);
+    goto complete;
+  }
+  if (sigprocmask(SIG_SETMASK, &previous, NULL) == 0) {
+    ct_storage_timeout_compound_active = 0;
+    operation(context);
+    ct_storage_timeout_compound_active = 1;
+  }
+  (void)setitimer(ITIMER_REAL, &remaining, NULL);
+  (void)sigprocmask(SIG_SETMASK, &previous, NULL);
+complete:
+  errno = saved_errno;
 }
 
 #define CT_STORAGE_TIMEOUT_INT_CALL(call) \

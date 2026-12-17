@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 OR MIT */
 #include "backend_bubblewrap.h"
+#include "startup_log.h"
 
 #include <fcntl.h>
 #include <inttypes.h>
@@ -59,6 +60,7 @@ int main(void)
   char root[] = "/tmp/mkchad-v1/container-tools-c11/bwrap.XXXXXX";
   char workspace[4096], source[4096], absent[4096], usr[4096], bin[4096];
   char opt[4096];
+  char data[] = "/tmp/mkchad-v1/container-tools-c11/bwrap-startup.XXXXXX";
   char *payload[] = {"/bin/true", "argument", NULL};
   int trampoline;
   int control;
@@ -97,6 +99,27 @@ int main(void)
   request.trampoline_descriptor = trampoline; request.control_descriptor = control;
   request.inherited_descriptor = inherited;
   request.payload = payload; request.bubblewrap_path = "/fixture/bwrap";
+  if (mkdtemp(data) == NULL || setenv("XDG_DATA_HOME", data, 1) != 0 ||
+      unsetenv("CT_DRY_RUN") != 0 ||
+      setenv("CT_RUNTIME_STORAGE_TIMEOUT", "0.1", 1) != 0 ||
+      setenv("CT_STARTUP_LOG", "0", 1) != 0 ||
+      ct_nested_command_init(&command, CT_NESTED_ARGUMENT_LIMIT) != 0 ||
+      ct_backend_bubblewrap_arguments(&request, 0, &command) != CT_NESTED_BUILD_OK) return 3;
+  ct_nested_command_destroy(&command);
+  if (setenv("CT_STARTUP_LOG", "1", 1) != 0) return 3;
+  ct_startup_log_begin("host-exec");
+  if (setenv("CT_TEST_STARTUP_LOG_DELAY_MS", "15", 1) != 0 ||
+      ct_nested_command_init(&command, CT_NESTED_ARGUMENT_LIMIT) != 0 ||
+      ct_backend_bubblewrap_arguments(&request, 0, &command) != CT_NESTED_BUILD_OK) return 3;
+  ct_nested_command_destroy(&command);
+  if (unsetenv("CT_TEST_STARTUP_LOG_DELAY_MS") != 0 ||
+      setenv("CT_TEST_BUBBLEWRAP_STAT_DELAY_MS", "150", 1) != 0 ||
+      ct_nested_command_init(&command, CT_NESTED_ARGUMENT_LIMIT) != 0 ||
+      ct_backend_bubblewrap_arguments(&request, 0, &command) != CT_NESTED_BUILD_INTERNAL_FAILURE) return 3;
+  ct_nested_command_destroy(&command);
+  if (unsetenv("CT_TEST_BUBBLEWRAP_STAT_DELAY_MS") != 0 ||
+      setenv("CT_RUNTIME_STORAGE_TIMEOUT", "10", 1) != 0) return 3;
+  ct_startup_log_end(0);
   if (ct_nested_command_init(&command, CT_NESTED_ARGUMENT_LIMIT) != 0 ||
       ct_backend_bubblewrap_arguments(&request, 0, &command) != 0) return 3;
   if (strcmp(command.arguments[0], "/fixture/bwrap") != 0 ||

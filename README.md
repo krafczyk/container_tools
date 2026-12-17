@@ -36,7 +36,8 @@ keeps its status.
 [--backend bubblewrap|proot|rewrite] [--allow-degraded=rewrite] [--verbose] -- COMMAND`
 uses Bubblewrap, then PRoot, then rewrite. Forced backends never fall back.
 Unknown, empty, missing, or duplicate backend selectors fail with usage status
-before configuration, manifest, allocation, or backend access. `--verbose`
+before configuration, manifest, payload allocation, or backend access (an
+attempt's private startup recorder may already be active). `--verbose`
 writes a bounded backend-selection diagnostic to stderr before dispatch.
 Rewrite is automatic only for `semantics = "rewrite"`; a full-root profile must
 opt in with `--allow-degraded=rewrite`. It warns and intentionally does not
@@ -78,6 +79,28 @@ cmake --install /tmp/mkchad-v1/container-tools-c11/release --prefix /opt/contain
 The executable and scripts use their exact selected sibling path. CMake source
 installation is the supported host installation interface; this runtime product
 does not build, verify, or install archives.
+
+## Private Startup Flight Recorder
+
+Startup attempts write redacted structured events to
+`${XDG_DATA_HOME:-$HOME/.local/share}/container_tools/startup_logs/<generation>/events.jsonl`.
+This covers native and compatibility foreground launches, persistent execution
+and identity preparation, and nested `host exec`/`host doctor`. Each invocation
+gets a separate generation, including failures before an instance identity exists.
+Help/version, inspection, cache maintenance, and `CT_DRY_RUN` do not start a
+recorder. Set `CT_STARTUP_LOG=0` to disable it; set
+`CT_STARTUP_LOG_DETAILS=1` explicitly to include exact filesystem path breadcrumbs.
+
+Logs never contain payload arguments, environment values, credentials, probe
+nonces, raw mount tables, or transcripts. Backend stdout/stderr is **not retained**.
+Recording failures are nonfatal and attempt one fixed stderr warning per generation.
+Existing log directory ownership/modes do not gate recording; ordinary writable
+paths and symlinked directories work without permission repair.
+These files are diagnostic evidence,
+never recovery, cache, backend-selection, or process-signaling authority.
+Writes are synchronous: a stalled shared data filesystem can still stall kernel
+I/O; there is no asynchronous logger or hard filesystem-latency guarantee.
+See [startup log schema and limits](docs/startup-logs.md).
 
 ## Persistent Instance Identity
 

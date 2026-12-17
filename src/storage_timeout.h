@@ -13,13 +13,29 @@ int ct_storage_timeout_is_valid(void);
  * Run one bounded compound storage operation under a single deadline.
  *
  * The callback must return promptly after an interrupted filesystem call and
- * must not invoke another `ct_storage_timeout_*` operation.
+ * must not invoke another bounded `ct_storage_timeout_*` operation. Optional
+ * diagnostics may use ct_storage_timeout_diagnostic_call().
  *
  * @param operation Compound operation to invoke exactly once.
  * @param context Opaque callback context.
  * @return The callback result, or -1 with errno set on timeout/setup failure.
  */
 int ct_storage_timeout_call(int (*operation)(void *), void *context);
+
+/**
+ * Run optional synchronous diagnostics without charging an active compound
+ * storage deadline. Serialized, non-thread-safe, like ct_storage_timeout_call.
+ *
+ * @param operation Diagnostic callback, invoked once when safe; must leave signal
+ * handlers/masks unchanged and must not install timers or invoke bounded storage
+ * operations.
+ * @param context Opaque callback context, passed unchanged.
+ * @return Nothing. Skips the callback if the timer cannot safely be suspended.
+ * Preserves errno, signal masks/dispositions, pending signals, and the remaining
+ * layout budget (including an already expired deadline). Does not bound I/O or
+ * make uninterruptible kernel calls recoverable.
+ */
+void ct_storage_timeout_diagnostic_call(void (*operation)(void *), void *context);
 
 /** Run one filesystem metadata or mutation operation under the storage deadline. */
 int ct_storage_timeout_lstat(const char *path, struct stat *status);

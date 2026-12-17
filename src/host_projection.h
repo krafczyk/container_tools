@@ -1,4 +1,10 @@
 /* SPDX-License-Identifier: Apache-2.0 OR MIT */
+/**
+ * Projection preparation emits best-effort cache/discovery/probe evidence to
+ * an explicitly active startup_log.h recorder. Source paths are omitted unless
+ * detail recording was opted into. Logging never initializes itself here and
+ * its failures do not affect selection, cache validity, or cleanup authority.
+ */
 #ifndef CONTAINER_TOOLS_HOST_PROJECTION_H
 #define CONTAINER_TOOLS_HOST_PROJECTION_H
 

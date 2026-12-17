@@ -1,4 +1,9 @@
 /* SPDX-License-Identifier: Apache-2.0 OR MIT */
+/**
+ * Handled probe interruptions emit best-effort evidence before the existing
+ * signal re-raise when a startup_log.h recorder is explicitly active. This
+ * does not begin diagnostic storage or change cleanup/signal semantics.
+ */
 #ifndef CONTAINER_TOOLS_SUPERVISOR_H
 #define CONTAINER_TOOLS_SUPERVISOR_H
 

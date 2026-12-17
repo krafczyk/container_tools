@@ -19,6 +19,7 @@
 #include "mount.h"
 #include "package.h"
 #include "runtime.h"
+#include "startup_log.h"
 
 #include "package_identity.h"
 
@@ -36,10 +37,26 @@
 #define CT_EXIT_USAGE 64
 #define CT_EXIT_PACKAGE 78
 
+static void ct_startup_command(const char *operation, int count, char **arguments)
+{
+  if (count == 1 && (strcmp(arguments[0], "--help") == 0 ||
+                    strcmp(arguments[0], "--version") == 0)) return;
+  ct_startup_log_begin(operation);
+}
+
 static int ct_internal_compatibility(int argument_count, char **arguments)
 {
+  if (argument_count >= 4) {
+    if (strcmp(arguments[3], "ct_exec.sh") == 0)
+      ct_startup_command("exec", argument_count - 4, arguments + 4);
+    else if (strcmp(arguments[3], "ct_shell.sh") == 0)
+      ct_startup_command("shell", argument_count - 4, arguments + 4);
+    else if (strcmp(arguments[3], "ct_instance_exec.sh") == 0)
+      ct_startup_command("instance-exec", argument_count - 4, arguments + 4);
+  }
   if (argument_count < 4 ||
       ct_package_verify_compatibility_identity(arguments[2], arguments[3]) != 0) {
+    ct_startup_log_event("compatibility", "error", CT_EXIT_PACKAGE, 0, "package-identity", NULL);
     ct_cli_diagnostic("compatibility launcher", "package-identity",
                       "reinstall the compatibility scripts and container-tools executable from the same package, then retry");
     return CT_EXIT_PACKAGE;
@@ -371,7 +388,9 @@ static int ct_host_exec(int argument_count, char **arguments)
                       "free memory or reduce concurrent work, then retry");
     return 125;
   }
+  ct_startup_log_event("host-config", "begin", 0, 0, NULL, config_path);
   loaded = ct_host_config_load(config_path, profile_name, &workspace->profile);
+  ct_startup_log_event("host-config", "end", (int)loaded, 0, NULL, config_path);
   if (loaded == CT_HOST_CONFIG_ABSENT && config_path == NULL && profile_name == NULL) { ct_host_default_profile(&workspace->profile); loaded = CT_HOST_CONFIG_OK; }
   if (loaded != CT_HOST_CONFIG_OK) {
     ct_host_config_diagnostic("host exec", loaded);
@@ -397,9 +416,11 @@ static int ct_host_exec(int argument_count, char **arguments)
   }
   ct_path_map_manifest_init(&manifest, &map, &workspace->profile);
   if (workspace->profile.mount_plan_configured != 0) {
+    ct_startup_log_event("host-mount-plan", "begin", 0, 0, "read", workspace->profile.mount_plan);
     const enum ct_mount_plan_read_status mount_status = ct_mount_plan_read_status(
         workspace->profile.mount_plan, &workspace->metadata,
         ct_path_map_manifest_entry, &manifest);
+    ct_startup_log_event("host-mount-plan", "end", (int)mount_status, 0, "read", workspace->profile.mount_plan);
 
     if (mount_status != CT_MOUNT_PLAN_READ_OK) {
       ct_host_mount_plan_diagnostic("host exec", mount_status,
@@ -572,7 +593,9 @@ static int ct_host_doctor(int argument_count, char **arguments)
     goto invalid;
   }
   memset(&mount_plan, 0, sizeof(mount_plan));
+  ct_startup_log_event("host-config", "begin", 0, 0, NULL, config_path);
   loaded = ct_host_config_load(config_path, profile_name, &workspace->profile);
+  ct_startup_log_event("host-config", "end", (int)loaded, 0, NULL, config_path);
   if (loaded == CT_HOST_CONFIG_ABSENT && config_path == NULL && profile_name == NULL) { ct_host_default_profile(&workspace->profile); loaded = CT_HOST_CONFIG_OK; }
   if (loaded != CT_HOST_CONFIG_OK) {
     ct_host_config_diagnostic("host doctor", loaded);
@@ -595,9 +618,11 @@ static int ct_host_doctor(int argument_count, char **arguments)
   mount_plan.detail = "";
   ct_path_map_manifest_init(&manifest, &map, &workspace->profile);
   if (workspace->profile.mount_plan_configured != 0) {
+    ct_startup_log_event("host-mount-plan", "begin", 0, 0, "read", workspace->profile.mount_plan);
     manifest_status = ct_mount_plan_read_status(
         workspace->profile.mount_plan, &workspace->metadata,
         ct_path_map_manifest_entry, &manifest);
+    ct_startup_log_event("host-mount-plan", "end", (int)manifest_status, 0, "read", workspace->profile.mount_plan);
     if (manifest_status != CT_MOUNT_PLAN_READ_OK) {
       if (manifest_status == CT_MOUNT_PLAN_READ_FUTURE) {
         ct_host_mount_plan_diagnostic("host doctor", manifest_status,
@@ -632,6 +657,7 @@ static int ct_host_doctor(int argument_count, char **arguments)
       }
     }
   }
+  ct_startup_log_event("host-mount-plan", "decision", !manifest_ready, 0, mount_plan.status, NULL);
   if (manifest_ready != 0 &&
       (ct_host_add_projections(&workspace->profile, &map) != 0 ||
        ct_path_map_sort(&map) != 0)) {
@@ -1255,7 +1281,7 @@ complete:
   return ct_mount_plan_command_output_end(&output) != 0 ? 125 : result;
 }
 
-int main(int argument_count, char **arguments)
+static int ct_command_main(int argument_count, char **arguments)
 {
   struct ct_cli parsed;
 
@@ -1305,15 +1331,19 @@ int main(int argument_count, char **arguments)
     return ct_mount_plan_location_command(argument_count - 4, arguments + 4);
   }
   if (parsed.command == CT_COMMAND_EXEC) {
+    ct_startup_command("exec", argument_count - 2, arguments + 2);
     return ct_runtime_foreground_command(argument_count - 2, arguments + 2, 0);
   }
   if (parsed.command == CT_COMMAND_SHELL) {
+    ct_startup_command("shell", argument_count - 2, arguments + 2);
     return ct_runtime_foreground_command(argument_count - 2, arguments + 2, 1);
   }
   if (parsed.command == CT_COMMAND_INSTANCE_EXEC) {
+    ct_startup_command("instance-exec", argument_count - 3, arguments + 3);
     return ct_instance_command(argument_count - 3, arguments + 3, 0);
   }
   if (parsed.command == CT_COMMAND_INSTANCE_IDENTITY) {
+    ct_startup_command("instance-identity", argument_count - 3, arguments + 3);
     return ct_instance_command(argument_count - 3, arguments + 3, 1);
   }
   if (parsed.command == CT_COMMAND_INSTANCE_INSPECT) {
@@ -1323,13 +1353,22 @@ int main(int argument_count, char **arguments)
     return ct_instance_profile_inspect(argument_count - 4, arguments + 4);
   }
   if (parsed.command == CT_COMMAND_HOST_EXEC) {
+    ct_startup_command("host-exec", argument_count - 3, arguments + 3);
     return ct_host_exec(argument_count - 3, arguments + 3);
   }
   if (parsed.command == CT_COMMAND_HOST_DOCTOR) {
+    ct_startup_command("host-doctor", argument_count - 3, arguments + 3);
     return ct_host_doctor(argument_count - 3, arguments + 3);
   }
   if (parsed.command == CT_COMMAND_HOST_PROJECTION_CLEAR) {
     return ct_host_projection_clear_command(argument_count - 4, arguments + 4);
   }
   return CT_EXIT_USAGE;
+}
+
+int main(int argument_count, char **arguments)
+{
+  const int result = ct_command_main(argument_count, arguments);
+  ct_startup_log_end(result);
+  return result;
 }

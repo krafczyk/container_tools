@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 OR MIT */
 #include "process.h"
+#include "startup_log.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -373,7 +374,7 @@ enum ct_process_output {
   CT_PROCESS_OUTPUT_CAPTURE_QUIET
 };
 
-static int ct_process_run_operation_internal(char *const arguments[],
+static int ct_process_run_operation_impl(char *const arguments[],
                                              const char *operation,
                                              enum ct_process_output output,
                                              char capture[], size_t capture_size,
@@ -534,9 +535,12 @@ static int ct_process_run_operation_internal(char *const arguments[],
   if (sigaction(SIGTERM, &old_terminate, NULL) != 0) restore_failed = 1;
   if (sigaction(SIGINT, &old_interrupt, NULL) != 0) restore_failed = 1;
   if (sigprocmask(SIG_SETMASK, &old_mask, NULL) != 0) restore_failed = 1;
+  if (restore_failed || cleanup_failed || !child_done)
+    ct_startup_log_event("backend-operation", "cleanup-uncertain", 125, 0, operation, NULL);
   if (restore_failed) return 125;
   if (interrupted != 0) {
     ct_process_interrupted = 0;
+    ct_startup_log_event("backend-operation", "interrupted", 128 + interrupted, 0, operation, NULL);
     if (raise(interrupted) != 0) return 125;
     return 128 + interrupted;
   }
@@ -546,6 +550,21 @@ static int ct_process_run_operation_internal(char *const arguments[],
   if (WIFEXITED(status)) return WEXITSTATUS(status);
   if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
   return 125;
+}
+
+static int ct_process_run_operation_internal(char *const arguments[],
+                                             const char *operation,
+                                             enum ct_process_output output,
+                                             char capture[], size_t capture_size,
+                                             size_t *capture_length)
+{
+  int result;
+  ct_startup_log_event("backend-operation", "begin", 0, 0, operation, NULL);
+  result = ct_process_run_operation_impl(arguments, operation, output,
+                                             capture, capture_size, capture_length);
+  ct_startup_log_event("backend-operation", result == 124 ? "timeout" : "end",
+                      result, 0, operation, NULL);
+  return result;
 }
 
 int ct_process_run_operation(char *const arguments[], const char *operation)

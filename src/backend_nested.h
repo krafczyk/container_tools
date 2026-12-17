@@ -1,4 +1,10 @@
 /* SPDX-License-Identifier: Apache-2.0 OR MIT */
+/**
+ * Nested execution/diagnosis emits best-effort lookup/layout/probe/dispatch
+ * evidence to an explicitly active startup_log.h recorder. No recorder starts
+ * here, and recording failures cannot alter backend ordering or exit policy.
+ * A dispatch breadcrumb means about-to-exec, not payload success.
+ */
 #ifndef CONTAINER_TOOLS_BACKEND_NESTED_H
 #define CONTAINER_TOOLS_BACKEND_NESTED_H
 

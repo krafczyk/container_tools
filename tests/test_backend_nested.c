@@ -3,7 +3,9 @@
 #include "executable.h"
 #include "package_identity.h"
 #include "trampoline.h"
+#include "startup_log.h"
 
+#include <dirent.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>
@@ -75,6 +77,11 @@ static int fake_backend_main(int argument_count, char **arguments)
     const char *configured = strcmp(backend, "bwrap") == 0
                                  ? getenv("CT_FAKE_BWRAP_PROBE")
                                  : getenv("CT_FAKE_PROOT_PROBE");
+    if (configured != NULL && strncmp(configured, "interrupt-", 10U) == 0) {
+      const int signal_number = strcmp(configured, "interrupt-int") == 0 ? SIGINT : SIGTERM;
+      if (expected_pid == NULL || kill((pid_t)strtol(expected_pid, NULL, 10), signal_number) != 0) return 125;
+      for (;;) pause();
+    }
     if (configured != NULL && strcmp(configured, "0") != 0) return atoi(configured);
   }
   execv(trampoline, arguments + index + 1);
@@ -122,6 +129,38 @@ static int clear_log(const char *path)
   return descriptor < 0 || close(descriptor) != 0;
 }
 
+static int startup_contains(const char *data, const char *expected)
+{
+  char root[4096];
+  DIR *directory;
+  struct dirent *entry;
+  int found = 0;
+  (void)snprintf(root, sizeof(root), "%s/container_tools/startup_logs", data);
+  directory = opendir(root);
+  if (directory == NULL) return 0;
+  while ((entry = readdir(directory)) != NULL) {
+    char file[8192];
+    char *contents;
+    size_t length;
+    FILE *stream;
+    if (strncmp(entry->d_name, "ct-v1-", 6U) != 0) continue;
+    (void)snprintf(file, sizeof(file), "%s/%s/events.jsonl", root, entry->d_name);
+    stream = fopen(file, "r");
+    if (stream == NULL) continue;
+    contents = malloc(CT_STARTUP_LOG_MAX_BYTES + 1U);
+    if (contents == NULL) { (void)fclose(stream); break; }
+    length = fread(contents, 1U, CT_STARTUP_LOG_MAX_BYTES, stream);
+    contents[length] = '\0';
+    if (strstr(contents, expected) != NULL) found = 1;
+    free(contents);
+    (void)fclose(stream);
+  }
+  (void)closedir(directory);
+  return found;
+}
+
+static int ct_test_nested_wait_status;
+
 static int ct_test_nested_execute(const struct ct_nested_request *request,
                                   const char *forced, int allow_rewrite)
 {
@@ -133,9 +172,14 @@ static int ct_test_nested_execute(const struct ct_nested_request *request,
     if (snprintf(expected, sizeof(expected), "%lu", (unsigned long)getpid()) >=
             (int)sizeof(expected) ||
         setenv("CT_NESTED_EXPECT_PID", expected, 1) != 0) _exit(125);
-    _exit(ct_backend_nested_execute(request, forced, allow_rewrite));
+    int result;
+    ct_startup_log_begin("host-exec");
+    result = ct_backend_nested_execute(request, forced, allow_rewrite);
+    ct_startup_log_end(result);
+    _exit(result);
   }
   if (waitpid(child, &status, 0) != child) return 125;
+  ct_test_nested_wait_status = status;
   if (WIFEXITED(status)) return WEXITSTATUS(status);
   return WIFSIGNALED(status) ? 128 + WTERMSIG(status) : 125;
 }
@@ -143,6 +187,7 @@ static int ct_test_nested_execute(const struct ct_nested_request *request,
 int main(int argument_count, char **arguments)
 {
   char work[] = "/tmp/mkchad-v1/container-tools-c11/nested.XXXXXX";
+  char startup_data[] = "/tmp/mkchad-v1/container-tools-c11/nested-startup.XXXXXX";
   char root[4096], proc[4096], workspace[4096], unsupported[4096];
   char bwrap[4096], proot[4096], log[4096], self[64];
   char *payload[] = {self, "--nested-payload", NULL};
@@ -165,6 +210,11 @@ int main(int argument_count, char **arguments)
   if (argument_count == 2 && strcmp(arguments[1], "--nested-payload") == 0) {
     return payload_main(argument_count, arguments);
   }
+  if (mkdtemp(startup_data) == NULL ||
+      setenv("XDG_DATA_HOME", startup_data, 1) != 0 ||
+      setenv("CT_STARTUP_LOG", "1", 1) != 0 ||
+      unsetenv("CT_DRY_RUN") != 0 ||
+      setenv("CT_STARTUP_LOG_DETAILS", "0", 1) != 0) return 1;
   if (snprintf(self, sizeof(self), "/proc/self/exe") >= (int)sizeof(self) ||
       mkdtemp(work) == NULL || snprintf(root, sizeof(root), "%s/root", work) >= (int)sizeof(root) ||
       snprintf(proc, sizeof(proc), "%s/proc", root) >= (int)sizeof(proc) ||
@@ -209,6 +259,24 @@ int main(int argument_count, char **arguments)
   if (ct_test_nested_execute(&request, "bubblewrap", 0) != 128 + SIGTERM ||
       line_count(log) != 2) return 5;
   environment[2].value = "41";
+  {
+    int signal_index;
+    for (signal_index = 0; signal_index < 2; ++signal_index) {
+      char interrupted_data[4096];
+      const int signal_number = signal_index == 0 ? SIGTERM : SIGINT;
+      (void)snprintf(interrupted_data, sizeof(interrupted_data), "%s/interrupt-%d", startup_data, signal_index);
+      environment[3].value = signal_index == 0 ? "interrupt-term" : "interrupt-int";
+      if (setenv("XDG_DATA_HOME", interrupted_data, 1) != 0 ||
+          clear_log(log) != 0 || ct_test_nested_execute(&request, NULL, 0) != 128 + signal_number ||
+          !WIFSIGNALED(ct_test_nested_wait_status) ||
+          WTERMSIG(ct_test_nested_wait_status) != signal_number ||
+          line_count(log) != 1 ||
+          !startup_contains(interrupted_data, "\"event\":\"interrupted\"") ||
+          startup_contains(interrupted_data, "\"event\":\"fallback\"") ||
+          startup_contains(interrupted_data, "\"event\":\"about-to-exec\"")) return 6;
+    }
+    if (setenv("XDG_DATA_HOME", startup_data, 1) != 0) return 6;
+  }
   environment[3].value = "7";
   if (clear_log(log) != 0 || ct_test_nested_execute(&request, NULL, 0) != 41 ||
       line_count(log) != 3) return 6;
@@ -218,6 +286,7 @@ int main(int argument_count, char **arguments)
       strcmp(reports[1].reason_code, "earlier-backend-ready") != 0 ||
        line_count(log) != 1) return 7;
   environment[3].value = "126";
+  ct_startup_log_begin("host-exec");
   if (ct_backend_nested_execute_detailed(&request, "bubblewrap", 0, &failure) !=
           125 ||
       failure != CT_NESTED_PRE_DISPATCH_POLICY_DENIED) return 7;
@@ -226,6 +295,13 @@ int main(int argument_count, char **arguments)
           125 ||
       failure != CT_NESTED_PRE_DISPATCH_PROBE_TIMEOUT) return 7;
   environment[3].value = "0";
+  ct_startup_log_end(125);
+  if (!startup_contains(startup_data, "\"result\":126") ||
+      !startup_contains(startup_data, "\"event\":\"timeout\"") ||
+      !startup_contains(startup_data, "\"event\":\"fallback\"") ||
+      !startup_contains(startup_data, "\"event\":\"about-to-exec\"") ||
+      startup_contains(startup_data, "\"path\":")) return 7;
+  ct_startup_log_begin("host-doctor");
   request.bubblewrap_path = "/not-a-container-tools-backend";
   if (ct_backend_nested_execute_detailed(&request, "bubblewrap", 0, &failure) !=
           125 ||
@@ -238,6 +314,8 @@ int main(int argument_count, char **arguments)
   }
 #ifdef CT_NESTED_INFRASTRUCTURE_TEST_SEAM
   if (!log_equals(log, "proot probe\nproot launch\n")) return 8;
+  if (!startup_contains(startup_data, "\"reason\":\"planner-rejected\"") ||
+      !startup_contains(startup_data, "\"reason\":\"unsupported-file-type\"")) return 8;
 #endif
   if (unsetenv("CT_TEST_BUBBLEWRAP_ASSEMBLY_ROOT") != 0 ||
       unlink(unsupported) != 0) return 8;
@@ -248,6 +326,7 @@ int main(int argument_count, char **arguments)
       failure != CT_NESTED_PRE_DISPATCH_CLEANUP_UNCERTAIN ||
       line_count(log) != 0 ||
       unsetenv("CT_TEST_NESTED_INFRASTRUCTURE_FAILURE") != 0) return 8;
+  if (!startup_contains(startup_data, "\"event\":\"infrastructure-failed\"")) return 8;
 #endif
   bad = open("/dev/null", O_RDONLY);
   if (bad < 0) return 8;
@@ -270,6 +349,7 @@ int main(int argument_count, char **arguments)
   if (ct_backend_nested_requires_read_only(&request) == 0 ||
       ct_test_nested_execute(&request, "proot", 0) != 125) return 10;
   ct_path_map_destroy(&map);
+  ct_startup_log_end(0);
   return close(inherited) != 0 || close(control) != 0 || close(trampoline) != 0 ||
                   unlink(log) != 0 || unlink(bwrap) != 0 || unlink(proot) != 0 ||
                   rmdir(workspace) != 0 || rmdir(proc) != 0 ||
