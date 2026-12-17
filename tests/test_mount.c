@@ -15,6 +15,7 @@ int main(void)
   char config[] = "/tmp/mkchad-v1/container-tools-c11/mount-config.XXXXXX";
   char paths[CT_MOUNT_MAX_PATHS][CT_MOUNT_PATH_MAX];
   char output[256];
+  struct ct_mount_options options;
   size_t path_count = 1U;
   int descriptor;
   FILE *stream;
@@ -31,8 +32,28 @@ int main(void)
       fclose(stream) != 0 || setenv("CT_MOUNT_CFG", config, 1) != 0 ||
       ct_mount_collect_environment(paths, &path_count) !=
           CT_MOUNT_ENVIRONMENT_CONFIG_ADD_PATH || path_count != 0U ||
-      unlink(config) != 0) {
+      ct_mount_load_environment(&options) != CT_MOUNT_ENVIRONMENT_CONFIG_ADD_PATH ||
+      options.count != 0U) {
     (void)fputs("persistent mount configuration accepted a remapped --add-path\n", stderr);
+    return 1;
+  }
+  stream = fopen(config, "w");
+  if (stream == NULL || fputs("--exclude-path /infinia --exclude-fs redfs\n", stream) == EOF ||
+      fclose(stream) != 0 ||
+      setenv("MOUNT_DETECTOR_ARGS", "--exclude-path /other", 1) != 0 ||
+      ct_mount_load_environment(&options) != CT_MOUNT_ENVIRONMENT_OK ||
+      options.count != 5U || strcmp(options.tokens[0], "--exclude-path") != 0 ||
+      strcmp(options.tokens[1], "/infinia") != 0 ||
+      strcmp(options.tokens[2], "/other") != 0 ||
+      strcmp(options.tokens[3], "--exclude-fs") != 0 ||
+      strcmp(options.tokens[4], "redfs") != 0 ||
+      setenv("MOUNT_DETECTOR_ARGS", "--unsupported value", 1) != 0 ||
+      ct_mount_load_environment(&options) != CT_MOUNT_ENVIRONMENT_EXTRA_OPTIONS ||
+      options.count != 0U ||
+      unsetenv("MOUNT_DETECTOR_ARGS") != 0 || unlink(config) != 0 ||
+      ct_mount_load_environment(&options) != CT_MOUNT_ENVIRONMENT_OK ||
+      options.count != 0U) {
+    (void)fputs("shared mount options lost grouping, validation, or missing-file behavior\n", stderr);
     return 1;
   }
   return 0;

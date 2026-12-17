@@ -9,7 +9,6 @@
 #include <string.h>
 
 #define CT_MOUNT_TOKEN_MAX CT_MOUNT_MAX_PATHS
-#define CT_MOUNT_FILE_MAX 65536U
 
 static bool ct_mount_is_flag(const char *token)
 {
@@ -334,26 +333,23 @@ int ct_mount_detect_command(int argument_count, char *const arguments[])
   return 0;
 }
 
-enum ct_mount_environment_status ct_mount_collect_environment(
-    char paths[CT_MOUNT_MAX_PATHS][CT_MOUNT_PATH_MAX], size_t *path_count)
+enum ct_mount_environment_status ct_mount_load_environment(
+    struct ct_mount_options *options)
 {
   char config_path[CT_MOUNT_PATH_MAX];
   char file_contents[CT_MOUNT_FILE_MAX + 1U] = "";
   char extra_contents[CT_MOUNT_FILE_MAX + 1U] = "";
-  char formatted[CT_MOUNT_FILE_MAX + 1U];
   const char *file_tokens[CT_MOUNT_TOKEN_MAX];
   const char *extra_tokens[CT_MOUNT_TOKEN_MAX];
-  const char *formatted_tokens[CT_MOUNT_TOKEN_MAX];
-  size_t file_count = 0U, extra_count = 0U, formatted_count = 0U;
-  size_t index;
+  size_t file_count = 0U, extra_count = 0U;
   const char *configured = getenv("CT_MOUNT_CFG");
   const char *extra = getenv("MOUNT_DETECTOR_ARGS");
   const char *home = getenv("HOME");
   enum ct_mount_status status;
   enum ct_mount_environment_status environment_status;
 
-  if (paths == NULL || path_count == NULL) return CT_MOUNT_ENVIRONMENT_INTERNAL;
-  *path_count = 0U;
+  if (options == NULL) return CT_MOUNT_ENVIRONMENT_INTERNAL;
+  options->count = 0U;
   if (configured == NULL || configured[0] == '\0') {
     if (home == NULL || home[0] != '/' ||
         snprintf(config_path, sizeof(config_path), "%s/.config/ct_mount.conf", home) >=
@@ -386,12 +382,26 @@ enum ct_mount_environment_status ct_mount_collect_environment(
       CT_MOUNT_ENVIRONMENT_EXTRA_CT_BIND);
   if (environment_status != CT_MOUNT_ENVIRONMENT_OK) return environment_status;
   if (ct_mount_format_args(file_tokens, file_count, extra_tokens, extra_count,
-                            formatted, sizeof(formatted)) != CT_MOUNT_OK ||
-      ct_mount_tokenize(formatted, formatted_tokens, &formatted_count) != CT_MOUNT_OK) {
+                            options->contents, sizeof(options->contents)) != CT_MOUNT_OK ||
+      ct_mount_tokenize(options->contents, options->tokens, &options->count) != CT_MOUNT_OK) {
+    options->count = 0U;
     return CT_MOUNT_ENVIRONMENT_COMBINED_OPTIONS;
   }
-  if (ct_mount_collect((int)formatted_count, (char *const *)formatted_tokens,
-                        paths, path_count) != 0) return CT_MOUNT_ENVIRONMENT_DISCOVERY;
+  return CT_MOUNT_ENVIRONMENT_OK;
+}
+
+enum ct_mount_environment_status ct_mount_collect_environment(
+    char paths[CT_MOUNT_MAX_PATHS][CT_MOUNT_PATH_MAX], size_t *path_count)
+{
+  struct ct_mount_options options;
+  enum ct_mount_environment_status status;
+  size_t index;
+  if (paths == NULL || path_count == NULL) return CT_MOUNT_ENVIRONMENT_INTERNAL;
+  *path_count = 0U;
+  status = ct_mount_load_environment(&options);
+  if (status != CT_MOUNT_ENVIRONMENT_OK) return status;
+  if (ct_mount_collect((int)options.count, (char *const *)options.tokens,
+                         paths, path_count) != 0) return CT_MOUNT_ENVIRONMENT_DISCOVERY;
   for (index = 0U; index < *path_count; ++index) {
     if (!ct_mount_is_persistent_path(paths[index])) {
       *path_count = 0U;

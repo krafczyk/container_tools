@@ -320,6 +320,19 @@ locking; reported ownership and permission bits are not admission criteria.
 The default cache root uses `XDG_RUNTIME_DIR`, then `XDG_CACHE_HOME`, then
 `$HOME/.cache`; `CT_HOST_PROJECTION_CACHE_ROOT` remains the explicit override.
 
+Explicit absolute `--exclude-path` values in `CT_MOUNT_CFG` (default
+`$HOME/.config/ct_mount.conf`) and `MOUNT_DETECTOR_ARGS` also apply to generated
+host projection. For example, `--exclude-path /infinia` prevents discovery from
+resolving, querying metadata for, or traversing that lexical subtree, even on a
+cold launch after reboot. Matching uses path-component boundaries, not substring matching.
+Ancestor trees are split rather than bound over excluded descendants; intentional
+exclusions do not produce a partial-projection warning. Changing these options
+selects a different projection-cache key, so previously cached plans cannot
+silently restore an excluded tree. Detector default exclusions, `--exclude-fs`,
+and `--add-path` retain their detector-only meanings. These are discovery
+exclusions, not a sandbox: aliases, native runtime mounts, and explicit caller
+binds are not access-controlled by them.
+
 Docker and Podman use primary-only groups unless aggregate proof conclusively
 reports a supported broader realization. SingularityCE and Apptainer retain
 their native inherited caller groups. Selection policy is launcher state, not a

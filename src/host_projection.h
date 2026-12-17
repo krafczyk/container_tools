@@ -26,9 +26,16 @@ int ct_host_projection_source_is_eligible(const char *path, const char *filesyst
  * Derive the canonical profile-v7 selection-record key for one local launch.
  *
  * Hashes the effective endpoint, executable, host identity, image, runtime
- * options, requested group mode, boot identity, and sorted caller groups using
- * the established NUL-framed Bash-compatible representation. Returns nonzero
- * when any bounded effective input cannot be finalized.
+ * options, requested group mode, boot identity, and sorted caller groups.
+ * Explicit absolute `--exclude-path` values from the mount environment append
+ * a versioned, NUL-framed policy suffix; no-exclusion keys retain the existing
+ * representation. Returns nonzero when configuration cannot be read/validated
+ * or any bounded effective input cannot be finalized.
+ * @param backend Selected supported outer runtime.
+ * @param image Image selector included in the identity.
+ * @param output Receives the 64-character lowercase hexadecimal key and NUL.
+ * @return Zero on success; nonzero on unavailable or malformed input.
+ * @sideeffect Reads mount configuration and effective host identity.
  */
 int ct_host_projection_cache_key(const char *backend, const char *image,
                                  char output[65]);
@@ -74,6 +81,12 @@ int ct_host_projection_test_cache_root(char output[4096]);
  * ownership and permission bits are not admission criteria for managed cache
  * state. The caller applies the
  * required-mode complete-selection policy before constructing payload argv.
+ * Explicit absolute `--exclude-path` options from `CT_MOUNT_CFG` (or
+ * `$HOME/.config/ct_mount.conf`) and `MOUNT_DETECTOR_ARGS` filter lexical source
+ * subtrees before discovery or resolution. Ancestors are split to avoid
+ * covering excluded descendants. Intentional exclusions are complete relative
+ * to that policy, not access-control boundaries; filesystem aliases and
+ * caller-provided binds remain outside that guarantee.
  *
  * @param backend Selected supported backend.
  * @param image Image selector included in the cache identity.

@@ -8,6 +8,78 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+static int excluded_source_regression(const char *work, const char *root,
+                                      const char *visible)
+{
+  char config[4096], options[8192], before[65], after[65], retained[4096], runtime[4096];
+  char nested[4096], sibling[4096], kept[4096];
+  struct ct_host_projection selection;
+  struct stat log_before, log_after;
+  FILE *stream;
+  size_t index;
+  if (snprintf(retained, sizeof(retained), "%s/retained", root) >= (int)sizeof(retained) ||
+      mkdir(retained, 0700) != 0 ||
+      snprintf(nested, sizeof(nested), "%s/infinia", retained) >= (int)sizeof(nested) ||
+      snprintf(sibling, sizeof(sibling), "%s/infinia-other", retained) >= (int)sizeof(sibling) ||
+      snprintf(kept, sizeof(kept), "%s/keep", retained) >= (int)sizeof(kept) ||
+      mkdir(nested, 0700) != 0 || mkdir(sibling, 0700) != 0 || mkdir(kept, 0700) != 0 ||
+      snprintf(runtime, sizeof(runtime), "%s/fake/apptainer", work) >= (int)sizeof(runtime) ||
+      symlink("docker", runtime) != 0 ||
+      snprintf(config, sizeof(config), "%s/exclusions.conf", work) >= (int)sizeof(config) ||
+      setenv("CT_MOUNT_CFG", config, 1) != 0 ||
+      ct_host_projection_cache_key("apptainer", "excluded-image", before) != 0 ||
+      ct_host_projection_prepare("apptainer", "excluded-image", "required",
+                                 0, &selection) != 0 ||
+      strcmp(selection.strategy, "fallback") != 0)
+    return 1;
+  stream = fopen(config, "w");
+  if (stream == NULL || fprintf(stream, "--exclude-path %s %s/\n", visible, nested) < 0 ||
+      fclose(stream) != 0 ||
+      ct_host_projection_cache_key("apptainer", "excluded-image", after) != 0)
+    return 1;
+  if (strcmp(before, after) == 0) {
+    (void)fputs("explicit projection exclusions did not invalidate the cache key\n", stderr);
+    return 1;
+  }
+  if (setenv("CT_TEST_HOST_PROJECTION_FORBIDDEN_SOURCE", visible, 1) != 0) return 1;
+  for (index = 0U; index < 4U; ++index) {
+    const char *backend = index < 2U ? "apptainer" : "docker";
+    int saw_sibling = 0, saw_kept = 0;
+    if (snprintf(options, sizeof(options), "%s/runtime.log", work) >= (int)sizeof(options) ||
+        stat(options, &log_before) != 0 ||
+        ct_host_projection_prepare(backend, "excluded-image", "required",
+                                   0, &selection) != 0 ||
+        strcmp(selection.strategy, "fallback") != 0 ||
+        strcmp(selection.completeness, "complete") != 0 ||
+        stat(options, &log_after) != 0 ||
+        (index % 2U == 1U && log_before.st_size != log_after.st_size)) return 1;
+    for (size_t entry = 0U; entry < selection.entry_count; ++entry) {
+      if (strcmp(selection.entries[entry].source, visible) == 0 ||
+          strcmp(selection.entries[entry].source, root) == 0 ||
+          strcmp(selection.entries[entry].source, retained) == 0 ||
+          strcmp(selection.entries[entry].source, nested) == 0) {
+        (void)fputs("excluded source or its covering parent was projected\n", stderr);
+        return 1;
+      }
+      if (strcmp(selection.entries[entry].source, sibling) == 0) saw_sibling = 1;
+      if (strcmp(selection.entries[entry].source, kept) == 0) saw_kept = 1;
+    }
+    if (!saw_sibling || !saw_kept) return 1;
+    if (setenv("CT_TEST_HOST_PROJECTION_FORBIDDEN_SOURCE", nested, 1) != 0) return 1;
+  }
+  if (snprintf(options, sizeof(options), "--exclude-path %s", root) >= (int)sizeof(options) ||
+      setenv("MOUNT_DETECTOR_ARGS", options, 1) != 0 ||
+      ct_host_projection_prepare("apptainer", "excluded-image", "auto",
+                                 0, &selection) != 0 ||
+      selection.entry_count != 0U ||
+      unsetenv("MOUNT_DETECTOR_ARGS") != 0 ||
+      unsetenv("CT_TEST_HOST_PROJECTION_FORBIDDEN_SOURCE") != 0 ||
+      rmdir(nested) != 0 || rmdir(sibling) != 0 || rmdir(kept) != 0 ||
+      rmdir(retained) != 0 ||
+      unsetenv("CT_MOUNT_CFG") != 0) return 1;
+  return 0;
+}
+
 int main(void)
 {
   char work[] = "/tmp/mkchad-v1/container-tools-c11/native-host-projection.XXXXXX";
@@ -19,7 +91,9 @@ int main(void)
   char cache_key[65];
   char selected_cache[4096];
   size_t bytes;
-  if (setenv("CT_HOST_PROJECTION_HOSTNAME", "fixture-host", 1) != 0 ||
+  if (setenv("CT_MOUNT_CFG", "/dev/null", 1) != 0 ||
+      unsetenv("MOUNT_DETECTOR_ARGS") != 0 ||
+      setenv("CT_HOST_PROJECTION_HOSTNAME", "fixture-host", 1) != 0 ||
       setenv("CT_HOST_PROJECTION_EXECUTABLE", "/fixture/apptainer", 1) != 0 ||
       setenv("CT_HOST_PROJECTION_ENDPOINT", "local", 1) != 0 ||
       setenv("CT_HOST_PROJECTION_UID", "1000", 1) != 0 ||
@@ -177,7 +251,9 @@ int main(void)
                   selection.entry_count);
     return 1;
   }
-  if (unsetenv("CT_TEST_STORAGE_STAT_ENOTCONN") != 0 || rmdir(visible) != 0 ||
+  if (unsetenv("CT_TEST_STORAGE_STAT_ENOTCONN") != 0 ||
+      excluded_source_regression(work, fallback_root, visible) != 0 ||
+      rmdir(visible) != 0 ||
       setenv("CT_TEST_STORAGE_OPENDIR_TIMEOUT", "1", 1) != 0 ||
       ct_host_projection_prepare("docker", "fallback-timeout-image", "auto", 1,
                                  &selection) != 0 ||

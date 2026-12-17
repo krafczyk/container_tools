@@ -6,6 +6,7 @@
 #include "storage.h"
 #include "storage_timeout.h"
 #include "process.h"
+#include "mount.h"
 
 #include "yyjson.h"
 
@@ -36,6 +37,58 @@ static unsigned long ct_cache_temporary_sequence;
 struct ct_cache_locks { int global; int key; };
 
 struct ct_mountinfo { char path[CT_HOST_PATH_MAX]; char filesystem[32]; };
+
+struct ct_projection_exclusions {
+  struct ct_mount_options options;
+  const char *paths[CT_MOUNT_MAX_PATHS];
+  size_t count;
+};
+
+static int ct_projection_exclusions_load(struct ct_projection_exclusions *exclusions)
+{
+  size_t index;
+  int path_group = 0;
+  exclusions->count = 0U;
+  if (ct_mount_load_environment(&exclusions->options) != CT_MOUNT_ENVIRONMENT_OK)
+    return 1;
+  for (index = 0U; index < exclusions->options.count; ++index) {
+    const char *token = exclusions->options.tokens[index];
+    if (strncmp(token, "--", 2U) == 0) {
+      path_group = strcmp(token, "--exclude-path") == 0;
+    } else if (path_group && token[0] == '/') {
+      exclusions->paths[exclusions->count++] = token;
+    }
+  }
+  return 0;
+}
+
+static int ct_projection_path_excluded(const struct ct_projection_exclusions *exclusions,
+                                        const char *path)
+{
+  size_t index;
+  for (index = 0U; index < exclusions->count; ++index) {
+    const char *prefix = exclusions->paths[index];
+    size_t length = strlen(prefix);
+    while (length > 1U && prefix[length - 1U] == '/') --length;
+    if ((length == 1U && prefix[0] == '/') ||
+        (strncmp(path, prefix, length) == 0 &&
+         (path[length] == '\0' || path[length] == '/'))) return 1;
+  }
+  return 0;
+}
+
+static int ct_projection_excluded_descendant(
+    const struct ct_projection_exclusions *exclusions, const char *source)
+{
+  const size_t length = strlen(source);
+  size_t index;
+  for (index = 0U; index < exclusions->count; ++index) {
+    const char *path = exclusions->paths[index];
+    if (strcmp(source, "/") == 0 ||
+        (strncmp(path, source, length) == 0 && path[length] == '/')) return 1;
+  }
+  return 0;
+}
 
 static int ct_unix_endpoint(const char *endpoint)
 {
@@ -246,7 +299,8 @@ static int ct_mountinfo_read(struct ct_mountinfo mounts[CT_HOST_CACHE_MAX_PAIRS]
   return 0;
 }
 
-static int ct_entry_add(struct ct_host_projection *selection, const char *source)
+static int ct_entry_add(struct ct_host_projection *selection, const char *source,
+                         const struct ct_projection_exclusions *exclusions)
 {
   struct stat status;
   char resolved[CT_HOST_PATH_MAX];
@@ -254,14 +308,23 @@ static int ct_entry_add(struct ct_host_projection *selection, const char *source
   const char *relative;
   char *target;
   size_t index;
+  if (ct_projection_path_excluded(exclusions, source)) return 0;
   if (root == NULL || root[0] == '\0') root = "/";
   if (selection->entry_count == CT_HOST_PROJECTION_MAX_ENTRIES || !ct_host_projection_source_is_eligible(source, NULL) ||
       ct_root_relative(source, root, &relative) != 0) { (void)snprintf(selection->completeness, sizeof(selection->completeness), "partial"); return 0; }
+#ifdef CT_STORAGE_TIMEOUT_TEST_SEAM
+  if (getenv("CT_TEST_HOST_PROJECTION_FORBIDDEN_SOURCE") != NULL &&
+      strcmp(source, getenv("CT_TEST_HOST_PROJECTION_FORBIDDEN_SOURCE")) == 0) {
+    (void)fputs("excluded projection source reached filesystem access\n", stderr);
+    return 1;
+  }
+#endif
   target = realpath(source, resolved);
   if (target == NULL) return ct_projection_omittable_error(errno) ? 0 : 1;
   if (ct_storage_timeout_stat(source, &status) != 0)
     return ct_projection_omittable_error(errno) ? 0 : 1;
-  if (!ct_host_projection_source_is_eligible(target, NULL)) return 0;
+  if (!ct_host_projection_source_is_eligible(target, NULL) ||
+      ct_projection_path_excluded(exclusions, target)) return 0;
   for (index = 0U; index < selection->entry_count; ++index) if (strcmp(selection->entries[index].source, source) == 0) return 0;
   if (ct_copy(selection->entries[selection->entry_count].source, source) != 0 || ct_copy(selection->entries[selection->entry_count].target, target) != 0 ||
        snprintf(selection->entries[selection->entry_count].destination, CT_HOST_PATH_MAX, "%s%s", "/host", strcmp(source, "/") == 0 ? "" : source) >= (int)CT_HOST_PATH_MAX) return 1;
@@ -278,25 +341,30 @@ static int ct_entry_compare(const void *left, const void *right)
   return strcmp(left_path, right_path);
 }
 
-static int ct_build_direct(struct ct_host_projection *selection)
+static int ct_build_direct(struct ct_host_projection *selection,
+                            const struct ct_projection_exclusions *exclusions)
 {
   struct ct_mountinfo *mounts;
   const char *root = getenv("CT_HOST_PROJECTION_SOURCE_ROOT");
   size_t count, index;
   if (root == NULL || root[0] == '\0') root = "/";
+  /* A root bind would expose excluded descendants even without enumerating them. */
+  if (exclusions->count != 0U) return 1;
   selection->entry_count = 0U; (void)snprintf(selection->completeness, sizeof(selection->completeness), "complete");
   mounts = calloc(CT_HOST_CACHE_MAX_PAIRS, sizeof(*mounts));
-  if (mounts == NULL || ct_mountinfo_read(mounts, &count) != 0 || ct_entry_add(selection, root) != 0) { free(mounts); return 1; }
-  for (index = 0U; index < count; ++index) if (strcmp(mounts[index].path, root) != 0 && ct_host_projection_source_is_eligible(mounts[index].path, mounts[index].filesystem) != 0 && ct_entry_add(selection, mounts[index].path) != 0) { free(mounts); return 1; }
+  if (mounts == NULL || ct_mountinfo_read(mounts, &count) != 0 || ct_entry_add(selection, root, exclusions) != 0) { free(mounts); return 1; }
+  for (index = 0U; index < count; ++index) if (strcmp(mounts[index].path, root) != 0 && ct_host_projection_source_is_eligible(mounts[index].path, mounts[index].filesystem) != 0 && ct_entry_add(selection, mounts[index].path, exclusions) != 0) { free(mounts); return 1; }
   qsort(selection->entries, selection->entry_count, sizeof(selection->entries[0]), ct_entry_compare);
   free(mounts);
   return 0;
 }
 
-static int ct_fallback_has_excluded_descendant(const struct ct_mountinfo mounts[], size_t count, const char *source)
+static int ct_fallback_has_excluded_descendant(const struct ct_mountinfo mounts[], size_t count, const char *source,
+                                               const struct ct_projection_exclusions *exclusions)
 {
   size_t index;
   const size_t length = strlen(source);
+  if (ct_projection_excluded_descendant(exclusions, source)) return 1;
   for (index = 0U; index < count; ++index) {
     if (strncmp(mounts[index].path, source, length) == 0 && mounts[index].path[length] == '/' &&
         !ct_host_projection_source_is_eligible(mounts[index].path, mounts[index].filesystem)) return 1;
@@ -305,12 +373,14 @@ static int ct_fallback_has_excluded_descendant(const struct ct_mountinfo mounts[
 }
 
 static int ct_build_fallback_branch(struct ct_host_projection *selection, const struct ct_mountinfo mounts[], size_t count,
-                                    const char *source, size_t depth, size_t *visited)
+                                    const char *source, size_t depth, size_t *visited,
+                                    const struct ct_projection_exclusions *exclusions)
 {
   DIR *directory;
   struct dirent *entry;
-  if (!ct_host_projection_source_is_eligible(source, NULL)) return 0;
-  if (!ct_fallback_has_excluded_descendant(mounts, count, source)) return ct_entry_add(selection, source);
+  if (!ct_host_projection_source_is_eligible(source, NULL) ||
+      ct_projection_path_excluded(exclusions, source)) return 0;
+  if (!ct_fallback_has_excluded_descendant(mounts, count, source, exclusions)) return ct_entry_add(selection, source, exclusions);
   if (depth >= 64U || *visited >= CT_HOST_FALLBACK_MAX_VISITED) { (void)snprintf(selection->completeness, sizeof(selection->completeness), "partial"); return 0; }
   directory = ct_storage_timeout_opendir(source);
   if (directory == NULL) return ct_projection_omittable_error(errno) ? 0 : 1;
@@ -321,13 +391,14 @@ static int ct_build_fallback_branch(struct ct_host_projection *selection, const 
     if (*visited >= CT_HOST_FALLBACK_MAX_VISITED) { (void)snprintf(selection->completeness, sizeof(selection->completeness), "partial"); break; }
     ++*visited;
     if (snprintf(child, sizeof(child), "%s%s%s", source, strcmp(source, "/") == 0 ? "" : "/", entry->d_name) >= (int)sizeof(child) ||
-        ct_build_fallback_branch(selection, mounts, count, child, depth + 1U, visited) != 0) { (void)ct_storage_timeout_closedir(directory); return 1; }
+        ct_build_fallback_branch(selection, mounts, count, child, depth + 1U, visited, exclusions) != 0) { (void)ct_storage_timeout_closedir(directory); return 1; }
   }
   if (errno != 0 || ct_storage_timeout_closedir(directory) != 0) return 1;
   return 0;
 }
 
-static int ct_build_fallback(struct ct_host_projection *selection)
+static int ct_build_fallback(struct ct_host_projection *selection,
+                              const struct ct_projection_exclusions *exclusions)
 {
   struct ct_mountinfo *mounts;
   const char *root = getenv("CT_HOST_PROJECTION_SOURCE_ROOT");
@@ -336,6 +407,7 @@ static int ct_build_fallback(struct ct_host_projection *selection)
   size_t count, visited = 0U;
   if (root == NULL || root[0] == '\0') root = "/";
   selection->entry_count = 0U; (void)snprintf(selection->completeness, sizeof(selection->completeness), "complete");
+  if (ct_projection_path_excluded(exclusions, root)) return 0;
   mounts = calloc(CT_HOST_CACHE_MAX_PAIRS, sizeof(*mounts));
   if (mounts == NULL || ct_mountinfo_read(mounts, &count) != 0 || (directory = ct_storage_timeout_opendir(root)) == NULL) { free(mounts); return 1; }
   errno = 0;
@@ -345,7 +417,7 @@ static int ct_build_fallback(struct ct_host_projection *selection)
     if (visited >= CT_HOST_FALLBACK_MAX_VISITED) { (void)snprintf(selection->completeness, sizeof(selection->completeness), "partial"); break; }
     ++visited;
     if (snprintf(child, sizeof(child), "%s%s%s", root, strcmp(root, "/") == 0 ? "" : "/", entry->d_name) >= (int)sizeof(child)) { (void)ct_storage_timeout_closedir(directory); free(mounts); return 1; }
-    if (ct_build_fallback_branch(selection, mounts, count, child, 0U, &visited) != 0) { (void)ct_storage_timeout_closedir(directory); free(mounts); return 1; }
+    if (ct_build_fallback_branch(selection, mounts, count, child, 0U, &visited, exclusions) != 0) { (void)ct_storage_timeout_closedir(directory); free(mounts); return 1; }
   }
   if (errno != 0 || ct_storage_timeout_closedir(directory) != 0) { free(mounts); return 1; }
   qsort(selection->entries, selection->entry_count, sizeof(selection->entries[0]), ct_entry_compare);
@@ -782,8 +854,9 @@ static int ct_projection_groups(struct ct_projection_group groups[1024],
   return 0;
 }
 
-int ct_host_projection_cache_key(const char *backend, const char *image,
-                                 char output[65])
+static int ct_projection_cache_key(const char *backend, const char *image,
+                                    char output[65],
+                                    const struct ct_projection_exclusions *exclusions)
 {
   struct ct_sha256 hash;
   unsigned char raw[32];
@@ -849,7 +922,22 @@ int ct_host_projection_cache_key(const char *backend, const char *image,
   for (index = 0U; index < group_count; ++index) {
     ct_sha256_update(&hash, groups[index].text, strlen(groups[index].text) + 1U);
   }
+  if (exclusions->count != 0U) {
+    static const char policy[] = "host-projection-explicit-exclusions-v1";
+    ct_sha256_update(&hash, policy, sizeof(policy));
+    for (index = 0U; index < exclusions->count; ++index)
+      ct_sha256_update(&hash, exclusions->paths[index],
+                       strlen(exclusions->paths[index]) + 1U);
+  }
   ct_sha256_final(&hash, raw); ct_sha256_hex(raw, output); return 0;
+}
+
+int ct_host_projection_cache_key(const char *backend, const char *image,
+                                 char output[65])
+{
+  struct ct_projection_exclusions exclusions;
+  return ct_projection_exclusions_load(&exclusions) != 0 ? 1 :
+      ct_projection_cache_key(backend, image, output, &exclusions);
 }
 
 static int ct_cache_path(const char *key, char output[CT_HOST_PATH_MAX])
@@ -967,7 +1055,8 @@ static int ct_decimal(const char *value, size_t *number)
   return 0;
 }
 
-static int ct_cache_read(const char *key, struct ct_host_projection *selection)
+static int ct_cache_read(const char *key, struct ct_host_projection *selection,
+                          const struct ct_projection_exclusions *exclusions)
 {
   char path[CT_HOST_PATH_MAX], data[CT_HOST_CACHE_MAX_BYTES + 1U], *fields[7U + CT_HOST_CACHE_MAX_PAIRS * 2U];
   struct stat status, descriptor_status, final_status;
@@ -997,7 +1086,20 @@ static int ct_cache_read(const char *key, struct ct_host_projection *selection)
       (strcmp(fields[4], "primary-only") != 0 && strcmp(fields[4], "numeric-supplementary") != 0 && strcmp(fields[4], "keep-groups") != 0 && strcmp(fields[4], "native-inherited") != 0) ||
        (strcmp(fields[2], "fallback") == 0 ? count != 7U + pairs * 2U : (pairs != 0U || count != 7U))) return 2;
   (void)snprintf(selection->strategy, sizeof(selection->strategy), "%s", fields[2]); (void)snprintf(selection->completeness, sizeof(selection->completeness), "%s", fields[3]); (void)snprintf(selection->group_mode, sizeof(selection->group_mode), "%s", fields[4]); selection->entry_count = 0U;
-  if (strcmp(fields[2], "fallback") == 0) for (index = 0U; index < pairs; ++index) { const size_t before = selection->entry_count; if (fields[7U + index * 2U][0] != '/' || fields[8U + index * 2U][0] != '/' || ct_entry_add(selection, fields[7U + index * 2U]) != 0) return 2; if (selection->entry_count == before || strcmp(selection->entries[selection->entry_count - 1U].target, fields[8U + index * 2U]) != 0) (void)snprintf(selection->completeness, sizeof(selection->completeness), "partial"); }
+  if (strcmp(fields[2], "fallback") == 0) {
+    for (index = 0U; index < pairs; ++index) {
+      const size_t before = selection->entry_count;
+      const char *source = fields[7U + index * 2U];
+      const char *target = fields[8U + index * 2U];
+      if (source[0] != '/' || target[0] != '/' ||
+          ct_projection_path_excluded(exclusions, source) ||
+          ct_projection_excluded_descendant(exclusions, source) ||
+          ct_entry_add(selection, source, exclusions) != 0) return 2;
+      if (selection->entry_count == before ||
+          strcmp(selection->entries[selection->entry_count - 1U].target, target) != 0)
+        (void)snprintf(selection->completeness, sizeof(selection->completeness), "partial");
+    }
+  }
   return 0;
 }
 
@@ -1008,13 +1110,17 @@ int ct_host_projection_prepare(const char *backend, const char *image, const cha
   int cache_status;
   struct ct_cache_locks locks = {-1, -1};
   int terminal_failure = 0;
+  struct ct_projection_exclusions exclusions;
   if (backend == NULL || image == NULL || mode == NULL || selection == NULL || (strcmp(mode, "auto") != 0 && strcmp(mode, "required") != 0 && strcmp(mode, "disabled") != 0)) return 1;
   memset(selection, 0, sizeof(*selection)); ct_group_mode(backend, selection->group_mode);
   if (strcmp(mode, "disabled") == 0) return ct_host_projection_set_none(backend, selection);
   if (!ct_host_projection_endpoint_is_local(backend)) return 1;
-  if (ct_host_projection_cache_key(backend, image, key) != 0) return 1;
+  if (ct_projection_exclusions_load(&exclusions) != 0 ||
+      ct_projection_cache_key(backend, image, key, &exclusions) != 0) return 1;
   if (ct_cache_lock(key, &locks) != 0) return 1;
-  cache_status = refresh ? 1 : ct_cache_read(key, selection);
+  cache_status = refresh ? 1 : ct_cache_read(key, selection, &exclusions);
+  if (cache_status == 0 && exclusions.count != 0U &&
+      strcmp(selection->strategy, "direct") == 0) cache_status = 2;
   /* Cache bytes are advisory. An unrecognized record becomes a cold miss and
    * remains untouched until a complete current selection is ready to publish. */
   if (cache_status == 2) {
@@ -1023,16 +1129,16 @@ int ct_host_projection_prepare(const char *backend, const char *image, const cha
     cache_status = 1;
   }
   if (cache_status == 0) cache_hit = 1;
-  if (cache_hit && strcmp(selection->strategy, "direct") == 0) { if (ct_build_direct(selection) != 0) goto failed; }
+  if (cache_hit && strcmp(selection->strategy, "direct") == 0) { if (ct_build_direct(selection, &exclusions) != 0) goto failed; }
   if (cache_hit && ct_probe_sources_current(selection) != 0) goto failed;
   if (!cache_hit) {
     if (strcmp(backend, "docker") == 0 || strcmp(backend, "podman") == 0) {
-      const int probe = ct_build_direct(selection) == 0 && selection->entry_count != 0U ? ct_probe_projection(backend, image, selection) : 1;
+      const int probe = ct_build_direct(selection, &exclusions) == 0 && selection->entry_count != 0U ? ct_probe_projection(backend, image, selection) : 1;
       if (probe == 0) (void)snprintf(selection->strategy, sizeof(selection->strategy), "direct");
       else if (probe == 2) { terminal_failure = 1; goto failed; }
     }
     if (selection->strategy[0] == '\0') {
-      const int probe = ct_build_fallback(selection) == 0 && selection->entry_count != 0U ? ct_probe_projection(backend, image, selection) : 1;
+      const int probe = ct_build_fallback(selection, &exclusions) == 0 && selection->entry_count != 0U ? ct_probe_projection(backend, image, selection) : 1;
       if (probe == 0) (void)snprintf(selection->strategy, sizeof(selection->strategy), "fallback");
       else if (probe == 2) { terminal_failure = 1; goto failed; }
     }

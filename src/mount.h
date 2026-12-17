@@ -6,6 +6,21 @@
 
 #define CT_MOUNT_MAX_PATHS 1024U
 #define CT_MOUNT_PATH_MAX 4096U
+#define CT_MOUNT_FILE_MAX 65536U
+
+/**
+ * Validated detector options with token pointers borrowed from owned contents.
+ *
+ * `contents` owns the merged whitespace-tokenized options; `tokens` contains
+ * `count` pointers into that storage. Loading reads configuration but does not
+ * inspect named mount sources. Failed loads leave count zero.
+ * Do not copy this structure after loading it: pointers refer to its contents.
+ */
+struct ct_mount_options {
+  char contents[CT_MOUNT_FILE_MAX + 1U];
+  const char *tokens[CT_MOUNT_MAX_PATHS];
+  size_t count;
+};
 
 /** Result codes returned by bounded mount argument and detector operations. */
 enum ct_mount_status {
@@ -85,5 +100,18 @@ int ct_mount_detect_command(int argument_count, char *const arguments[]);
  */
 enum ct_mount_environment_status ct_mount_collect_environment(
     char paths[CT_MOUNT_MAX_PATHS][CT_MOUNT_PATH_MAX], size_t *path_count);
+
+/**
+ * Read and validate effective mount options without discovering or probing mounts.
+ *
+ * Reads `CT_MOUNT_CFG` or `$HOME/.config/ct_mount.conf` and merges optional
+ * whitespace-tokenized `MOUNT_DETECTOR_ARGS`. A missing file is empty.
+ * @param options Caller-owned storage receiving contents and borrowed tokens.
+ * @return A detailed environment status; count is zero on failure.
+ * @sideeffect Reads the selected configuration file only; does not access paths
+ *             named by options or create runtime state.
+ */
+enum ct_mount_environment_status ct_mount_load_environment(
+    struct ct_mount_options *options);
 
 #endif

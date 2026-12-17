@@ -508,23 +508,15 @@ static int ct_instance_add_state_mask(struct ct_instance_prepared *prepared,
 }
 
 static enum ct_instance_prepare_status ct_instance_add_detected_mounts(
-    struct ct_instance_prepared *prepared)
+    struct ct_instance_prepared *prepared,
+    char paths[CT_MOUNT_MAX_PATHS][CT_MOUNT_PATH_MAX], size_t count)
 {
-  char (*paths)[CT_MOUNT_PATH_MAX] = calloc(CT_MOUNT_MAX_PATHS, sizeof(*paths));
-  size_t count = 0U, index;
-  enum ct_instance_prepare_status result = CT_INSTANCE_PREPARE_INTERNAL;
-  if (paths == NULL) goto done;
-  prepared->mount_environment_status = ct_mount_collect_environment(paths, &count);
-  if (prepared->mount_environment_status != CT_MOUNT_ENVIRONMENT_OK) {
-    result = CT_INSTANCE_PREPARE_MOUNT_CONFIG;
-    goto done;
-  }
+  size_t index;
   for (index = 0U; index < count; ++index) {
     char target[CT_INSTANCE_PATH_MAX];
     if (ct_instance_normalize_path(paths[index], target) != 0) {
       prepared->mount_environment_status = CT_MOUNT_ENVIRONMENT_DETECTED_PATH;
-      result = CT_INSTANCE_PREPARE_MOUNT_CONFIG;
-      goto done;
+      return CT_INSTANCE_PREPARE_MOUNT_CONFIG;
     }
     if (strcmp(target, "/.container-tools-instance-identity") == 0 ||
         strcmp(target, "/.container-tools-bootstrap") == 0 ||
@@ -534,14 +526,10 @@ static enum ct_instance_prepare_status ct_instance_add_detected_mounts(
         strncmp(target, "/.container-tools-mount-plan/", 30U) == 0) continue;
     if (ct_instance_mount_add(prepared, paths[index], target, "detected-automatic",
                               "inherit", "runtime-default", 0, 1, 1) != 0) {
-      result = CT_INSTANCE_PREPARE_BIND;
-      goto done;
+      return CT_INSTANCE_PREPARE_BIND;
     }
   }
-  result = CT_INSTANCE_PREPARE_OK;
-done:
-  free(paths);
-  return result;
+  return CT_INSTANCE_PREPARE_OK;
 }
 
 static int ct_instance_field_append(const char **fields, size_t *field_count,
@@ -660,6 +648,8 @@ static enum ct_instance_prepare_status ct_instance_prepare(
   const char **fields = NULL;
   const char **projection_fields = NULL;
   char (*group_values)[32] = NULL;
+  char (*detected_paths)[CT_MOUNT_PATH_MAX] = NULL;
+  size_t detected_count = 0U;
   char uid[32], gid[32], host[256], projection_digest[65], runtime_argument_digest[65];
   char bootstrap_real[CT_INSTANCE_PATH_MAX] = "", bootstrap_stat[256] = "";
   char bootstrap_identity[CT_INSTANCE_PATH_MAX + 257U] = "";
@@ -711,6 +701,14 @@ static enum ct_instance_prepare_status ct_instance_prepare(
       goto done;
     }
   }
+  detected_paths = calloc(CT_MOUNT_MAX_PATHS, sizeof(*detected_paths));
+  if (detected_paths == NULL) goto done;
+  prepared->mount_environment_status =
+      ct_mount_collect_environment(detected_paths, &detected_count);
+  if (prepared->mount_environment_status != CT_MOUNT_ENVIRONMENT_OK) {
+    result = CT_INSTANCE_PREPARE_MOUNT_CONFIG;
+    goto done;
+  }
   if (ct_host_projection_prepare(request->backend, request->image,
                                  request->host_root, request->refresh,
                                  &projection) != 0 ||
@@ -729,7 +727,7 @@ static enum ct_instance_prepare_status ct_instance_prepare(
       goto done;
     }
   }
-  result = ct_instance_add_detected_mounts(prepared);
+  result = ct_instance_add_detected_mounts(prepared, detected_paths, detected_count);
   if (result != CT_INSTANCE_PREPARE_OK) {
     goto done;
   }
@@ -929,6 +927,7 @@ done:
   free(fields);
   free(projection_fields);
   free(group_values);
+  free(detected_paths);
   if (result != CT_INSTANCE_PREPARE_OK) ct_instance_prepared_free(prepared);
   return result;
 }

@@ -1127,4 +1127,58 @@ for gpu_backend in apptainer singularity; do
   ! contains_line "$calls/$((calls_before + 3))" /bin/fake-command || exit 1
 done
 
+# A changed exclusion must replace a warm projection before the new instance
+# profile is finalized, without losing unrelated projected siblings.
+exclusion_root="$work/exclusion-root"
+mkdir -p "$exclusion_root/infinia" "$exclusion_root/safe"
+export CT_HOST_PROJECTION_SOURCE_ROOT="$exclusion_root"
+for exclusion_source in default file environment; do
+  if [[ $exclusion_source == default ]]; then
+    unset CT_MOUNT_CFG
+    exclusion_config="$HOME/.config/ct_mount.conf"
+  else
+    export CT_MOUNT_CFG="$work/exclusion-config"
+    exclusion_config=$CT_MOUNT_CFG
+  fi
+  : > "$exclusion_config"
+  unset MOUNT_DETECTOR_ARGS
+  excluded_invoke() {
+    "$helper" --apptainer --ct-instance-root "$work/exclusion-$exclusion_source" \
+      --ct-host-root required -- "$image_path" /bin/fake-command exclusions
+  }
+  calls_before=$(<"$work/call-count")
+  set +e
+  excluded_invoke
+  original_status=$?
+  set -e
+  [[ $original_status == 23 ]] || exit 1
+  mapfile -t original_start < "$calls/$((calls_before + 2))"
+  original_name=${original_start[-1]}
+  if [[ $exclusion_source != environment ]]; then
+    printf '%s\n' "--exclude-path $exclusion_root/infinia" > "$exclusion_config"
+  else
+    export MOUNT_DETECTOR_ARGS="--exclude-path $exclusion_root/infinia"
+  fi
+  calls_before=$(<"$work/call-count")
+  set +e
+  excluded_invoke
+  excluded_status=$?
+  excluded_invoke
+  warm_excluded_status=$?
+  set -e
+  [[ $excluded_status == 23 && $warm_excluded_status == 23 \
+    && $(<"$work/call-count") == $((calls_before + 6)) ]] || {
+    printf '%s\n' 'explicit exclusion did not create and then reuse its persistent profile' >&2
+    exit 1
+  }
+  mapfile -t excluded_start < "$calls/$((calls_before + 2))"
+  excluded_name=${excluded_start[-1]}
+  [[ $excluded_name != "$original_name" ]] || exit 1
+  contains_line "$calls/$((calls_before + 2))" \
+    "type=bind,src=$exclusion_root/safe,dst=/host$exclusion_root/safe" || exit 1
+  ! contains_line "$calls/$((calls_before + 2))" \
+    "type=bind,src=$exclusion_root/infinia,dst=/host$exclusion_root/infinia" || exit 1
+  contains_line "$calls/$((calls_before + 6))" "instance://$excluded_name" || exit 1
+done
+
 printf '%s\n' 'container instance executor tests passed'
